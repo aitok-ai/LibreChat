@@ -1,6 +1,4 @@
 const mongoose = require('mongoose');
-const { CacheKeys } = require('librechat-data-provider');
-const getLogStores = require('~/cache/getLogStores');
 
 /**
  * Get recent conversations for a user
@@ -16,16 +14,21 @@ async function getRecentConvos(userId) {
 }
 
 /**
- * Get the hottest (most viewed) conversation for a user
- * @param {string} userId - The user ID
- * @returns {Promise<Object|null>} - The hottest conversation or null
+ * Get the hottest public conversations from other users
+ * @param {string} userId - The current user ID
+ * @returns {Promise<Array>} - Public conversations ordered by combined likes and views
  */
 async function getHottestConvo(userId) {
   const Conversation = mongoose.models.Conversation;
   if (!Conversation) {
-    return null;
+    return [];
   }
-  return Conversation.findOne({ user: userId }).sort({ viewCount: -1 }).lean();
+  return Conversation.aggregate([
+    { $match: { isPrivate: false, user: { $ne: userId } } },
+    { $addFields: { totalLikesAndViewCount: { $sum: ['$likes', '$viewCount'] } } },
+    { $sort: { totalLikesAndViewCount: -1 } },
+    { $limit: 200 },
+  ]);
 }
 
 /**

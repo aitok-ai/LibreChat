@@ -44,6 +44,18 @@ describe('sanitizeUserForResponse', () => {
     );
   });
 
+  it('keeps the social graph fields used by profiles', () => {
+    const social = {
+      followers: { 'follower-1': new Date('2026-01-01') },
+      following: { 'following-1': new Date('2026-01-02') },
+    };
+
+    expect(sanitizeUserForResponse({ ...publicFields, ...social } as unknown as IUser)).toEqual({
+      ...publicFields,
+      ...social,
+    });
+  });
+
   it('reads through a hydrated document', () => {
     const hydrated = {
       toObject: () => ({ ...publicFields, password: 'password-hash' }),
