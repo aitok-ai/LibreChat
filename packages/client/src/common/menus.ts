@@ -17,7 +17,15 @@ export interface MenuItemProps {
   hideOnClick?: boolean;
   dialog?: React.ReactElement;
   ariaHasPopup?:
-    boolean | 'dialog' | 'menu' | 'true' | 'false' | 'listbox' | 'tree' | 'grid' | undefined;
+    | boolean
+    | 'dialog'
+    | 'menu'
+    | 'true'
+    | 'false'
+    | 'listbox'
+    | 'tree'
+    | 'grid'
+    | undefined;
   ariaControls?: string;
   ariaLabel?: string;
   ariaChecked?: boolean;
@@ -29,5 +37,7 @@ export interface MenuItemProps {
     | RenderProp<React.HTMLAttributes<any> & { ref?: React.Ref<any> | undefined }>
     | React.ReactElement<any, string | React.JSXElementConstructor<any>>
     | undefined;
+  /** Options rendered together under a non-interactive, accessible section label. */
+  groupItems?: MenuItemProps[];
   subItems?: MenuItemProps[];
 }

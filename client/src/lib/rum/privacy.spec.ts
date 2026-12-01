@@ -241,6 +241,18 @@ it.each(['request', 'response'])(
   },
 );
 
+it('removes product correlation headers before export', () => {
+  const id = 'd79706cc-4ddf-4cf7-b99a-333755af9be8';
+  expect(
+    sanitizeSpanAttributes({
+      'http.request.header.x_librechat_product_session_id': id,
+      'http.request.header.x-librechat-product-submission-id': [id],
+      'HTTP.RESPONSE.HEADER.X_LIBRECHAT_PRODUCT_SESSION_ID': id,
+      'http.request.header.x_request_id': ['request-123'],
+    }),
+  ).toEqual({ 'http.request.header.x_request_id': ['request-123'] });
+});
+
 it('checks header names before URL redaction and preserves ordinary attributes', () => {
   expect(
     sanitizeSpanAttributes({
@@ -299,6 +311,8 @@ it.each([
   '/api/admin/langfuse/connection',
   '/api/admin/langfuse/connection/test',
   '/api/admin/skills/sync/credentials/github',
+  '/api/admin/events/connections',
+  '/api/admin/events/connections/install',
   '/api/admin/code-environments/worker-123/pairings',
   '/api/code-environments/pairings',
   '/api/code-environments/setup/complete',
@@ -357,6 +371,8 @@ it.each([
   '/api/admin/roles',
   '/api/admin/langfuse/prompts',
   '/api/admin/skills/sync/run',
+  '/api/admin/events/connections/conn_123',
+  '/api/admin/events/dead',
   '/api/code-environments',
   '/api/code-environments/worker-123/status',
   '/api/code-environments/setup/attempt-123/approve',

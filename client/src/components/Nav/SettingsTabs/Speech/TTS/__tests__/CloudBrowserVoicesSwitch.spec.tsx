@@ -9,7 +9,9 @@ describe('CloudBrowserVoicesSwitch', () => {
    * Mock function to set the cache-tts state.
    */
   let mockSetCloudBrowserVoices:
-    jest.Mock<void, [boolean]> | ((value: boolean) => void) | undefined;
+    | jest.Mock<void, [boolean]>
+    | ((value: boolean) => void)
+    | undefined;
 
   beforeEach(() => {
     mockSetCloudBrowserVoices = jest.fn();

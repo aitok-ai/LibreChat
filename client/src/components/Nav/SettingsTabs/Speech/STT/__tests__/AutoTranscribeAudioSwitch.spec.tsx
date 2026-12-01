@@ -9,7 +9,9 @@ describe('AutoTranscribeAudioSwitch', () => {
    * Mock function to set the auto-send-text state.
    */
   let mockSetAutoTranscribeAudio:
-    jest.Mock<void, [boolean]> | ((value: boolean) => void) | undefined;
+    | jest.Mock<void, [boolean]>
+    | ((value: boolean) => void)
+    | undefined;
 
   beforeEach(() => {
     mockSetAutoTranscribeAudio = jest.fn();

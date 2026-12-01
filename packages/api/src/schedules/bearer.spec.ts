@@ -7,11 +7,8 @@ import type {
   IRole,
   AppConfig,
 } from '@librechat/data-schemas';
-import type { ScheduledMCPIdentity, ScheduledMCPTarget } from 'librechat-data-provider';
-import type {
-  ScheduledMCPBearerResult,
-  ScheduledMCPResourceBearerResolver,
-} from './authorization/contract';
+import type { ScheduledMCPIdentity, RunGrantTarget } from 'librechat-data-provider';
+import type { ScheduledMCPBearerResult, ScheduledMCPResourceBearerResolver } from './bearer';
 import type { MCPOAuthTokens } from '~/mcp/oauth/types';
 import type { ParsedServerConfig } from '~/mcp/types';
 import {
@@ -29,20 +26,33 @@ import {
   cleanupMCPRequestContext,
   quiesceMCPRequestContext,
 } from '~/mcp/request';
-import { createScheduleMCPExecution, bindScheduledMCPInvocation } from './authorization/execution';
+import { createRunGrantExecution, bindRunGrantInvocation } from '~/agents/authority/execution';
 import { MockKeyv, createOAuthMCPServer } from '~/mcp/__tests__/helpers/oauthTestServer';
-import { getScheduledMCPConfigurationRevision } from './authorization/configuration';
-import { createScheduleMCPConsentService } from './authorization/service';
+import { getRunGrantConfigurationRevision } from '~/agents/authority/configuration';
 import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import { restoreExecutionContext } from '~/agents/authority/context';
+import { createRunGrantService } from '~/agents/authority/service';
 import { MCPConnectionFactory } from '~/mcp/MCPConnectionFactory';
-import { pinStorage } from './authorization/execution.helper';
+import { pinStorage } from '~/agents/authority/execution.helper';
+import { actingPrincipal } from '~/agents/authority/principal';
 import { createScheduleMCPPreflight } from './mcp';
 import { FlowStateManager } from '~/flow/manager';
 import { MCPConnection } from '~/mcp/connection';
 import { MCPManager } from '~/mcp/MCPManager';
+import { createSafeUser } from '~/utils/env';
 
 const user = { id: 'owner', tenantId: 'tenant', role: 'USER' } as IUser;
+/** What a connection or a tool call is handed: the user a run carries, which has no tenant. */
+const caller = createSafeUser(user) as IUser;
+/** Whom a scope is attached for: the user the request authenticated. */
+const principal = actingPrincipal(user)!;
+/** Attaches the owner's scope, as the run host and the readiness check do. */
+const attach = (
+  context: Parameters<typeof attachScheduledMCPBearer>[0],
+  host?: Parameters<typeof attachScheduledMCPBearer>[2],
+  stage: Parameters<typeof attachScheduledMCPBearer>[3] = 'invoke',
+  options: Parameters<typeof attachScheduledMCPBearer>[5] = {},
+) => attachScheduledMCPBearer(context, identity, host, stage, undefined, { principal, ...options });
 const identity: ScheduledMCPIdentity = {
   scheduleId: 'schedule',
   ownerId: user.id,
@@ -64,7 +74,7 @@ const config: ParsedServerConfig = {
 async function bearerFixture(serverConfig = config, everything = false, tools = ['echo']) {
   let time = Date.now();
   let allowed = true;
-  const target: ScheduledMCPTarget = {
+  const target: RunGrantTarget = {
     resource: {
       serverName: 'Files',
       url: serverConfig.url!,
@@ -80,7 +90,7 @@ async function bearerFixture(serverConfig = config, everything = false, tools = 
     ],
     policyRevision: 'offered-selections',
   };
-  target.resource.configurationRevision = getScheduledMCPConfigurationRevision(
+  target.resource.configurationRevision = getRunGrantConfigurationRevision(
     serverConfig,
     target.resource,
   );
@@ -91,18 +101,18 @@ async function bearerFixture(serverConfig = config, everything = false, tools = 
     enrollment: null,
   };
   const storage: ScheduleMCPConsentStorage = {
-    readScheduleMCPConsent: async () => structuredClone(snapshot),
-    confirmScheduleMCPConsent: async (input) => {
+    readRunGrant: async () => structuredClone(snapshot),
+    confirmRunGrant: async (input) => {
       snapshot.enrollment = structuredClone(input.enrollment);
       return true;
     },
     // As the real storage does: the grant itself is marked, and each of its consents.
-    revokeScheduleMCPConsent: async () => {
+    revokeRunGrant: async () => {
       if (snapshot.enrollment) snapshot.enrollment.revokedAtMs = time;
       for (const c of snapshot.enrollment?.consents ?? []) c.revokedAtMs = time;
       return true;
     },
-    admitScheduleMCPConsent: async (input) =>
+    admitRunGrant: async (input) =>
       (input.requireEnabled === false || snapshot.enabled) &&
       snapshot.configRevision === input.expectedConfigRevision &&
       snapshot.enrollment?.revision === input.revision &&
@@ -112,7 +122,7 @@ async function bearerFixture(serverConfig = config, everything = false, tools = 
     ...pinStorage(() => snapshot.enrollment),
   };
   const resolveEnrollment = jest.fn(async () => [structuredClone(target)]);
-  const consent = createScheduleMCPConsentService({
+  const consent = createRunGrantService({
     storage,
     resolveEnrollment,
     ...(everything && { resolveTools: async () => [] }),
@@ -147,8 +157,8 @@ async function bearerFixture(serverConfig = config, everything = false, tools = 
     now: () => time,
   });
   const context = createMCPRequestContext();
-  attachScheduledMCPBearer(context, identity, host);
-  const input = { context, config: serverConfig, user, serverName: 'Files' };
+  attach(context, host);
+  const input = { context, config: serverConfig, user: caller, serverName: 'Files' };
   const call = (agentId = 'root', tools = ['echo']) =>
     resolveScheduledMCPBearerConfig({ ...input, selection: { agentId, tools } });
   return {
@@ -178,9 +188,9 @@ async function bearerFixture(serverConfig = config, everything = false, tools = 
 
 it('defaults unattended direct-bearer connections to denial without contacting a browser or provider', async () => {
   const context = createMCPRequestContext();
-  attachScheduledMCPBearer(context, identity);
+  attach(context);
   await expect(
-    resolveScheduledMCPBearerConfig({ context, config, user, serverName: 'Files' }),
+    resolveScheduledMCPBearerConfig({ context, config, user: caller, serverName: 'Files' }),
   ).rejects.toMatchObject({ failure: { reason: 'provider_missing' } });
 });
 
@@ -189,7 +199,7 @@ it('can probe activation and owner-manual use while disabled, but never automati
   f.snapshot.enabled = false;
   const activation = createMCPRequestContext();
   // Readiness uses activation to validate re-enable before the write enables the row.
-  attachScheduledMCPBearer(activation, identity, f.host, 'activation');
+  attach(activation, f.host, 'activation');
   await expect(
     resolveScheduledMCPBearerConfig({ ...f.input, context: activation }),
   ).resolves.toMatchObject({ headers: { Authorization: 'Bearer resource-only' } });
@@ -198,7 +208,7 @@ it('can probe activation and owner-manual use while disabled, but never automati
     expect.anything(),
   );
   const manual = createMCPRequestContext();
-  attachScheduledMCPBearer(manual, identity, f.host, 'invoke', undefined, { manual: true });
+  attach(manual, f.host, 'invoke', { manual: true });
   await expect(
     resolveScheduledMCPBearerConfig({ ...f.input, context: manual }),
   ).resolves.toBeDefined();
@@ -211,7 +221,7 @@ it('can probe activation and owner-manual use while disabled, but never automati
     resolveScheduledMCPBearerConfig({ ...f.input, context: manual }),
   ).resolves.toBeDefined();
   await expect(f.call()).rejects.toMatchObject({ failure: { reason: 'binding_mismatch' } });
-  const execution = createScheduleMCPExecution({
+  const execution = createRunGrantExecution({
     storage: f.storage,
     loadAuthorization: async () => ({ authority: f.consent.authority }),
   });
@@ -364,7 +374,99 @@ it.each(['revoke', 'expiry', 'selection', 'root', 'revision', 'resource'] as con
     expect(f.resolveBearer).toHaveBeenCalledTimes(1);
   },
 );
-it('denies changed runtime routing, unknown child, mutation, and cross-tenant user before minting', async () => {
+describe('whom a scheduled bearer is minted for', () => {
+  const mismatch = { failure: { reason: 'binding_mismatch' } };
+  /** The owner's scope attached for `as`, asked for a bearer on behalf of `user`. */
+  const ask = async (
+    as: Parameters<typeof attachScheduledMCPBearer>[5] | null,
+    asked: { id: string } | undefined = caller,
+  ) => {
+    const f = await bearerFixture();
+    const context = createMCPRequestContext();
+    if (as === null) attachScheduledMCPBearer(context, identity, f.host);
+    else attachScheduledMCPBearer(context, identity, f.host, 'invoke', undefined, as);
+    const answer = resolveScheduledMCPBearerConfig({ ...f.input, context, user: asked });
+    return { f, answer };
+  };
+
+  it("mints a tenant's bearer for the user the run carries, who has no tenant", async () => {
+    expect(identity.tenantId).toBe('tenant');
+    expect(caller).toMatchObject({ id: 'owner' });
+    expect(caller).not.toHaveProperty('tenantId');
+    const { f, answer } = await ask({ principal });
+    await expect(answer).resolves.toMatchObject({
+      headers: { Authorization: 'Bearer resource-only' },
+    });
+    expect(f.resolveBearer).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['in another tenant', { userId: 'owner', tenantId: 'other' }],
+    ['in no tenant', { userId: 'owner' }],
+    ['who is not the owner', { userId: 'other', tenantId: 'tenant' }],
+  ])('mints nothing for a scope attached for a principal %s', async (_name, other) => {
+    const { f, answer } = await ask({ principal: other }, { id: other.userId });
+    await expect(answer).rejects.toMatchObject(mismatch);
+    expect(f.resolveBearer).not.toHaveBeenCalled();
+  });
+
+  it('mints nothing for a scope attached for nobody, whatever the caller says of its user', async () => {
+    // The owner's own record, tenant and all, is not a principal: only the host names one.
+    for (const as of [null, {}, { manual: true }] as const) {
+      const { f, answer } = await ask(as, user);
+      await expect(answer).rejects.toMatchObject(mismatch);
+      expect(f.resolveBearer).not.toHaveBeenCalled();
+    }
+  });
+
+  it('mints nothing for a caller other than the principal, or for no caller', async () => {
+    const other = await ask({ principal }, { id: 'other' });
+    await expect(other.answer).rejects.toMatchObject(mismatch);
+    const f = await bearerFixture();
+    await expect(
+      resolveScheduledMCPBearerConfig({ context: f.context, config, serverName: 'Files' }),
+    ).rejects.toMatchObject(mismatch);
+    expect(other.f.resolveBearer).not.toHaveBeenCalled();
+    expect(f.resolveBearer).not.toHaveBeenCalled();
+  });
+
+  it('takes no principal from its caller', async () => {
+    const f = await bearerFixture();
+    const context = createMCPRequestContext();
+    attachScheduledMCPBearer(context, identity, f.host);
+    // What a caller cannot type, sent anyway: the scope was attached for nobody and stays so.
+    const forged = { ...f.input, context, principal } as Parameters<
+      typeof resolveScheduledMCPBearerConfig
+    >[0];
+    await expect(resolveScheduledMCPBearerConfig(forged)).rejects.toMatchObject(mismatch);
+    expect(f.resolveBearer).not.toHaveBeenCalled();
+  });
+
+  it('takes the principal from the request that is being prepared', async () => {
+    const f = await bearerFixture();
+    const prepared = (as: { id: string; tenantId?: string }) => {
+      const req = { user: as, _isScheduledFire: true, body: {} };
+      const context = createMCPRequestContext();
+      prepareScheduledMCPBearer({
+        req,
+        context,
+        host: f.host,
+        executionContext: restoreExecutionContext(req, {
+          userId: as.id,
+          tenantId: as.tenantId,
+          agent_id: 'root',
+          scheduleId: 'schedule',
+        }),
+      });
+      return resolveScheduledMCPBearerConfig({ ...f.input, context });
+    };
+    await expect(prepared(user)).resolves.toMatchObject({
+      headers: { Authorization: 'Bearer resource-only' },
+    });
+  });
+});
+
+it('denies changed runtime routing, unknown child and mutation before minting', async () => {
   const f = await bearerFixture();
   await expect(f.call('unknown')).rejects.toMatchObject({
     failure: { reason: 'tool_policy_denied' },
@@ -372,9 +474,6 @@ it('denies changed runtime routing, unknown child, mutation, and cross-tenant us
   await expect(f.call('root', ['write'])).rejects.toMatchObject({
     failure: { reason: 'tool_policy_denied' },
   });
-  await expect(
-    resolveScheduledMCPBearerConfig({ ...f.input, user: { ...user, tenantId: 'other' } }),
-  ).rejects.toMatchObject({ failure: { reason: 'binding_mismatch' } });
   await expect(
     resolveScheduledMCPBearerConfig({
       ...f.input,
@@ -447,7 +546,7 @@ it('withholds provider completion when request cleanup closes the occurrence dur
 it('closes scheduled authority at request cleanup without closing unscheduled calls', async () => {
   const unscheduled = createMCPRequestContext();
   const scheduled = createMCPRequestContext();
-  attachScheduledMCPBearer(scheduled, identity);
+  attach(scheduled);
   await cleanupMCPRequestContext(unscheduled);
   await cleanupMCPRequestContext(scheduled);
   expect(unscheduled.cleanupStarted).toBe(true);
@@ -1003,18 +1102,20 @@ describe('scheduled resource bearer with real MCP SDK and HTTP', () => {
         { ci: true, ttl: 30000 },
       );
       try {
+        // As the tool is called in a run: for the user the run's config carries, who has no
+        // tenant, under a grant and a bearer scope placed for the tenant's authenticated owner.
         const input = {
-          user,
+          user: caller,
           serverName: 'Files',
           serverConfig: definition,
           requestScopedConnections: f.context,
           flowManager,
         };
-        const execution = createScheduleMCPExecution({
+        const execution = createRunGrantExecution({
           storage: f.storage,
           loadAuthorization: async () => ({ authority: f.consent.authority }),
         });
-        await execution.attach(f.context, identity, stage, true);
+        await execution.attach(f.context, identity, stage, true, { principal });
         const call = () =>
           manager.callTool({
             ...input,
@@ -1022,7 +1123,7 @@ describe('scheduled resource bearer with real MCP SDK and HTTP', () => {
             toolName: 'echo',
             toolArguments: { message: 'guarded' },
             scheduledBearerInvocation: bindScheduledMCPBearerInvocation(f.context, 'child', 'echo'),
-            scheduledMCPInvocation: bindScheduledMCPInvocation(f.context, 'child', 'echo'),
+            scheduledMCPInvocation: bindRunGrantInvocation(f.context, 'child', 'echo'),
           });
         await call();
         expect(calls).toBe(1);
@@ -1048,7 +1149,7 @@ describe('scheduled resource bearer with real MCP SDK and HTTP', () => {
     server.issuedTokens.add('static-key');
     server.tokenIssueTimes.set('static-key', Date.now());
     const context = createMCPRequestContext();
-    attachScheduledMCPBearer(context, identity);
+    attach(context);
     let connection: MCPConnection | undefined;
     try {
       connection = await MCPConnectionFactory.create(
@@ -1206,7 +1307,7 @@ describe('scheduled resource bearer with real MCP SDK and HTTP', () => {
       },
     });
     const context = createMCPRequestContext();
-    attachScheduledMCPBearer(context, identity);
+    attach(context);
     const session = jest.fn(async () => ({ access_token: 'browser-login' }));
     try {
       await expect(
@@ -1294,11 +1395,11 @@ it('cancels the occurrence-owned mint without aborting another occurrence or acc
 
 it('detaches stalled enrollment at the occurrence cutoff and withholds its late result', async () => {
   const f = await bearerFixture();
-  let entered!: () => void, release!: (value: ScheduledMCPTarget[]) => void;
+  let entered!: () => void, release!: (value: RunGrantTarget[]) => void;
   const started = new Promise<void>((resolve) => {
     entered = resolve;
   });
-  const enrollment = new Promise<ScheduledMCPTarget[]>((resolve) => {
+  const enrollment = new Promise<RunGrantTarget[]>((resolve) => {
     release = resolve;
   });
   f.resolveEnrollment.mockImplementationOnce(async () => {

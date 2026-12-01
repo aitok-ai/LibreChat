@@ -5,7 +5,9 @@ import type { RecoveryDispositions } from '../../core/steer/recovery';
 import type { Family } from './family';
 
 type SetStateActionWithReset<Value> =
-  Value | typeof RESET | ((prev: Value) => Value | typeof RESET);
+  | Value
+  | typeof RESET
+  | ((prev: Value) => Value | typeof RESET);
 
 /** Receipt-scoped safety decisions survive remounts and reloads in this tab.
  * No message content is stored. A crashed cancellation stays held, not sendable. */

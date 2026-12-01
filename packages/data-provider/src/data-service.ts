@@ -17,6 +17,22 @@ import type {
   SetSlackWorkspaceRoute,
 } from './types/channels';
 import type {
+  ConnectionBindRequest,
+  ConnectionMarkRequest,
+  ConnectionRemoved,
+  ConnectionInstall,
+  AdminConnections,
+  ConnectionChoicesResponse,
+  AdminConnection,
+} from './types/connections';
+import type {
+  SubscriptionCreateInput,
+  SubscriptionUpdateInput,
+  SubscriptionsResponse,
+  SubscriptionRunsResponse,
+  Subscription,
+} from './types/subscriptions';
+import type {
   ResponseReviewView,
   ResponseCancelReceipt,
   ResponseReviewDecision,
@@ -35,13 +51,20 @@ import type {
   TVideoJobStatusResponse,
 } from './types/videoJobs';
 import type {
+  DeadLetterDismissed,
+  DeadLetterRequeued,
+  DeadLetterParams,
+  DeadLetterPage,
+} from './types/dead';
+import type {
   ChannelIdentityClient,
   ChannelIdentityResult,
   ChannelLinkView,
 } from './types/channelIdentity';
 import type { TInsightsAccessResponse, TInsightsParams, TInsightsResponse } from './types/insights';
-import type { ScheduleMCPConsentView, ConfirmScheduleMCPConsent } from './types/scheduleConsent';
 import type { CodeSetupAttempt, CodeSetupApprovalRequest } from './codeSetup';
+import type { RunGrantView, ConfirmRunGrant } from './types/runGrant';
+import type { WatchesResponse } from './types/watches';
 import type { TFileConfig } from './file-config';
 import type * as tl from './types/tools';
 import type * as t from './types';
@@ -939,6 +962,54 @@ export const getToolCalls = (params: q.GetToolCallParams): Promise<q.ToolCallRes
 
 /* Files */
 
+export const getTrashedFiles = (cursor?: string): Promise<f.FilePage<f.TrashedFile>> =>
+  request.get(endpoints.fileTrash(), cursor ? { params: { cursor } } : undefined);
+export const trashFile = (id: string): Promise<void> => request.post(endpoints.trashedFile(id));
+export const restoreFile = (id: string): Promise<void> => request.post(endpoints.restoreFile(id));
+async function changeFileTrash(path: string, fileIds: string[]): Promise<f.FileTrashResult> {
+  try {
+    return await request.post(path, { fileIds });
+  } catch (error) {
+    const limit =
+      isAxiosError<{ maxFiles?: number }>(error) && error.response?.status === 413
+        ? error.response.data?.maxFiles
+        : undefined;
+    if (
+      typeof limit !== 'number' ||
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit >= fileIds.length
+    ) {
+      throw error;
+    }
+    const result: f.FileTrashResult = { changed: [], failed: [] };
+    for (let index = 0; index < fileIds.length; index += limit) {
+      const batch = fileIds.slice(index, index + limit);
+      try {
+        const response: f.FileTrashResult = await request.post(path, { fileIds: batch });
+        result.changed.push(...response.changed);
+        result.failed.push(...response.failed);
+      } catch {
+        result.failed.push(...batch);
+      }
+    }
+    return result;
+  }
+}
+
+export const moveFilesToTrash = (fileIds: string[]): Promise<f.FileTrashResult> =>
+  changeFileTrash(endpoints.fileTrash(), fileIds);
+export const restoreTrashedFiles = (fileIds: string[]): Promise<f.FileTrashResult> =>
+  changeFileTrash(endpoints.restoreTrashedFiles(), fileIds);
+export const purgeFile = (id: string): Promise<void> => request.delete(endpoints.trashedFile(id));
+
+export const getFileCatalog = (
+  filter: f.FileCatalogFilter,
+  cursor?: string,
+  signal?: AbortSignal,
+): Promise<f.FilePage<f.TFile>> =>
+  request.get(endpoints.fileCatalog(), { params: { ...filter, cursor }, signal });
+
 export const getFiles = (params?: { limit?: number }): Promise<f.TFile[]> => {
   return request.get(
     endpoints.files(),
@@ -1379,7 +1450,10 @@ export const listConversations = (
   return request.get(endpoints.conversations(params ?? {}));
 };
 
-export function getConversationById(id: string, signal?: AbortSignal): Promise<s.TConversation> {
+export function getConversationById(
+  id: string,
+  signal?: AbortSignal,
+): Promise<s.TConversationDetail> {
   return request.get(endpoints.conversationById(id), signal ? { signal } : undefined);
 }
 
@@ -1650,6 +1724,17 @@ export function cancelBackgroundTasks(
   return request.post(endpoints.backgroundTasksCancel(conversationId), body);
 }
 
+export function getFileExclusion(conversationId: string): Promise<t.TFileExclusion> {
+  return request.get(endpoints.fileExclusion(conversationId));
+}
+
+export function setFileExclusion(
+  conversationId: string,
+  body: t.TFileExclusionRequest,
+): Promise<t.TFileExclusion> {
+  return request.post(endpoints.fileExclusion(conversationId), body);
+}
+
 export function getConversationPullRequest(
   conversationId: string,
   options?: { signal?: AbortSignal },
@@ -1771,23 +1856,32 @@ export function getSchedules(): Promise<sch.TSchedulesResponse> {
 export async function enqueueAgentQueuedTurn(
   payload: qt.TEnqueueAgentQueuedTurnRequest,
 ): Promise<qt.TEnqueueAgentQueuedTurnResponse> {
-  if (payload.codeApprovalMode == null) {
+  if (payload.codeApprovalMode == null && payload.reasoningOverride == null) {
     return request.post(endpoints.agentQueuedTurns(), payload);
   }
+  const version = payload.reasoningOverride == null ? 2 : 3;
   const unsupported = () =>
-    Object.assign(new Error('Queued approval snapshots require protocol v2'), {
+    Object.assign(new Error(`Queued turn snapshots require protocol v${version}`), {
       response: { status: 409, data: { code: 'QUEUED_TURN_PROTOCOL_REQUIRED' } },
     });
   try {
     // The versioned URL is the capability gate. Do not preflight with a list:
     // retries must reach receipt lookup even when mutable access has changed.
-    return await request.post(endpoints.agentQueuedTurns(2), payload);
+    return await request.post(endpoints.agentQueuedTurns(version), payload);
   } catch (error) {
     const response = (error as { response?: { status?: number; data?: { code?: unknown } } })
       ?.response;
     const status = response?.status;
-    // Structured origin responses (notably priority fallback) are authoritative.
-    if ((status === 404 || status === 501) && typeof response?.data?.code !== 'string') {
+    // The local drain can replay reasoning, but cannot replay a captured approval mode.
+    const code = response?.data?.code;
+    const missingRoute = (status === 404 || status === 501) && typeof code !== 'string';
+    const unsupportedQueue =
+      status === 501 &&
+      (code === 'QUEUED_TURNS_UNSUPPORTED' || code === 'QUEUED_TURN_PRIORITY_UNSUPPORTED');
+    if (
+      payload.codeApprovalMode != null &&
+      (missingRoute || (payload.reasoningOverride != null && unsupportedQueue))
+    ) {
       throw unsupported();
     }
     throw error;
@@ -1985,6 +2079,43 @@ export function deleteGitHubSkillSyncCredential(
   credentialKey: string,
 ): Promise<{ credentialKey: string; deleted: boolean }> {
   return request.delete(endpoints.adminSkillsSyncCredential(credentialKey));
+}
+
+/* Dead letters of the agent trigger queue (admin) */
+export function listDeadLetters(params?: DeadLetterParams): Promise<DeadLetterPage> {
+  return request.get(endpoints.adminDeadLetters(params));
+}
+
+export function requeueDeadLetter(id: string): Promise<DeadLetterRequeued> {
+  return request.post(endpoints.adminDeadLetterRequeue(id));
+}
+
+export function dismissDeadLetter(id: string): Promise<DeadLetterDismissed> {
+  return request.delete(endpoints.adminDeadLetter(id));
+}
+
+/* Connections of agent events (admin) */
+export function listEventConnections(): Promise<AdminConnections> {
+  return request.get(endpoints.adminEventConnections());
+}
+
+export function installEventConnection(): Promise<ConnectionInstall> {
+  return request.post(endpoints.adminEventConnectionInstall());
+}
+
+export function bindEventConnection(body: ConnectionBindRequest): Promise<AdminConnection> {
+  return request.post(endpoints.adminEventConnections(), body);
+}
+
+export function markEventConnection(
+  id: string,
+  body: ConnectionMarkRequest,
+): Promise<AdminConnection> {
+  return request.patch(endpoints.adminEventConnection(id), body);
+}
+
+export function removeEventConnection(id: string): Promise<ConnectionRemoved> {
+  return request.delete(endpoints.adminEventConnection(id));
 }
 
 /* Roles */
@@ -2306,16 +2437,16 @@ export const getActiveJobs = (): Promise<ActiveJobsResponse> => {
   return request.get(endpoints.activeJobs());
 };
 
-export function getScheduleMCPConsent(id: string): Promise<ScheduleMCPConsentView> {
+export function getScheduleMCPConsent(id: string): Promise<RunGrantView> {
   return request.get(endpoints.scheduleMCPConsent(id));
 }
-export function getScheduleMCPOffer(agentId: string): Promise<ScheduleMCPConsentView> {
+export function getScheduleMCPOffer(agentId: string): Promise<RunGrantView> {
   return request.post(endpoints.scheduleMCPOffer(), { agent_id: agentId });
 }
 export function confirmScheduleMCPConsent(
   id: string,
-  payload: ConfirmScheduleMCPConsent,
-): Promise<ScheduleMCPConsentView> {
+  payload: ConfirmRunGrant,
+): Promise<RunGrantView> {
   return request.post(endpoints.scheduleMCPConsent(id), payload);
 }
 export function revokeScheduleMCPConsent(id: string, expectedRevision: string): Promise<void> {
@@ -2324,14 +2455,14 @@ export function revokeScheduleMCPConsent(id: string, expectedRevision: string): 
   });
 }
 
-export function getApiKeyMCPConsent(id: string, agentId: string): Promise<ScheduleMCPConsentView> {
+export function getApiKeyMCPConsent(id: string, agentId: string): Promise<RunGrantView> {
   return request.get(endpoints.apiKeyMCPConsent(id, agentId));
 }
 export function confirmApiKeyMCPConsent(
   id: string,
   agentId: string,
-  payload: ConfirmScheduleMCPConsent,
-): Promise<ScheduleMCPConsentView> {
+  payload: ConfirmRunGrant,
+): Promise<RunGrantView> {
   return request.post(endpoints.apiKeyMCPConsent(id, agentId), payload);
 }
 export function revokeApiKeyMCPConsent(
@@ -2340,6 +2471,56 @@ export function revokeApiKeyMCPConsent(
   expectedRevision: string,
 ): Promise<void> {
   return request.deleteWithOptions(endpoints.apiKeyMCPConsent(id, agentId), {
+    data: { expectedRevision },
+  });
+}
+
+export function getAgentEventConnections(): Promise<ConnectionChoicesResponse> {
+  return request.get(endpoints.agentEventConnections());
+}
+export function getAgentEventSubscriptions(agentId?: string): Promise<SubscriptionsResponse> {
+  return request.get(endpoints.agentEventSubscriptions(agentId));
+}
+export function createAgentEventSubscription(
+  payload: SubscriptionCreateInput,
+): Promise<Subscription> {
+  return request.post(endpoints.agentEventSubscriptions(), payload);
+}
+export function updateAgentEventSubscription(
+  id: string,
+  payload: SubscriptionUpdateInput,
+): Promise<Subscription> {
+  return request.patch(endpoints.agentEventSubscription(id), payload);
+}
+export function deleteAgentEventSubscription(id: string): Promise<void> {
+  return request.delete(endpoints.agentEventSubscription(id));
+}
+export function getAgentEventWatches(conversationId: string): Promise<WatchesResponse> {
+  return request.get(endpoints.agentEventWatches(conversationId));
+}
+export function deleteAgentEventWatch(id: string): Promise<void> {
+  return request.delete(endpoints.agentEventWatch(id));
+}
+export function getAgentEventSubscriptionRuns(
+  id: string,
+  limit?: number,
+): Promise<SubscriptionRunsResponse> {
+  return request.get(endpoints.agentEventSubscriptionRuns(id, limit));
+}
+export function getAgentEventSubscriptionGrant(id: string): Promise<RunGrantView> {
+  return request.get(endpoints.agentEventSubscriptionGrant(id));
+}
+export function confirmAgentEventSubscriptionGrant(
+  id: string,
+  payload: ConfirmRunGrant,
+): Promise<RunGrantView> {
+  return request.post(endpoints.agentEventSubscriptionGrant(id), payload);
+}
+export function revokeAgentEventSubscriptionGrant(
+  id: string,
+  expectedRevision: string,
+): Promise<void> {
+  return request.deleteWithOptions(endpoints.agentEventSubscriptionGrant(id), {
     data: { expectedRevision },
   });
 }

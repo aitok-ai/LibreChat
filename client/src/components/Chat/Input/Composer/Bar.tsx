@@ -1,4 +1,4 @@
-import React, { memo, useMemo, useState, useCallback } from 'react';
+import React, { memo, useRef, useMemo, useState, useCallback } from 'react';
 import { useRecoilState } from 'recoil';
 import * as Ariakit from '@ariakit/react';
 import { ComposerChip as Chip } from '@librechat/chat/components';
@@ -9,6 +9,7 @@ import type { TConversation, EModelEndpoint, EndpointFileConfig } from 'librecha
 import type { PaletteEntry, PaletteMode } from '~/hooks/Input/usePaletteEntries';
 import type { Dictation } from '~/hooks/Input/useDictation';
 import type { ExtendedFile, FileSetter } from '~/common';
+import { SERVERS_KEY, ServersChip, ServersCatalog, useServersEntry } from './Servers';
 import { VideoChip } from '~/components/Chat/Input/VideoSubMenu';
 import usePaletteEntries from '~/hooks/Input/usePaletteEntries';
 import MCPConfigDialog from '~/components/MCP/MCPConfigDialog';
@@ -277,7 +278,7 @@ function Bar({
   /* The same per-conversation state the palette's video row writes: the chip is
      this bar's projection of it, not a second copy of the toggle. */
   const [videoMode, setVideoMode] = useRecoilState(store.videoModeByConvoId(conversationId));
-  const allEntries = usePaletteEntries({
+  const { entries: allEntries, retrySkills } = usePaletteEntries({
     conversationId,
     agentId,
     enabled: showTools || agentId != null,
@@ -299,14 +300,26 @@ function Bar({
      turn, so it belongs in the tray above the textarea with files and quotes.
      Built-in tool pins remain visible while off. Pinning video adds a chip no
      palette entry carries, so it is appended after the projection. */
+  const [serversOpen, setServersOpen] = useState(false);
+  const serversTriggerRef = useRef<HTMLButtonElement>(null);
+  const openServers = useCallback(() => setServersOpen(true), []);
+  const closeServers = useCallback(() => setServersOpen(false), []);
+  const serversEntry = useServersEntry(entries, openServers);
+  /* Closed with the chip, so a chip that comes back does not reopen the list. */
+  if (serversEntry == null && serversOpen) {
+    setServersOpen(false);
+  }
   const barEntries = useMemo(() => {
-    const pinned = projectBarEntries(entries);
+    let projected = projectBarEntries(entries);
+    if (serversEntry != null) {
+      projected = [serversEntry, ...projected];
+    }
     /* Off for the same endpoints the palette hides the row for. */
     if (!videoMode || !showTools) {
-      return pinned;
+      return projected;
     }
-    return [...pinned, videoChipEntry(localize, () => setVideoMode(false))];
-  }, [entries, videoMode, showTools, localize, setVideoMode]);
+    return [...projected, videoChipEntry(localize, () => setVideoMode(false))];
+  }, [entries, serversEntry, videoMode, showTools, localize, setVideoMode]);
   /* Catalog order puts long skill and MCP names mid-row, stranding the rest of
      that row; packing widest-first fills the rows instead. */
   const { ordered: packedEntries, rootRef, widths } = useChipPacking(barEntries);
@@ -357,6 +370,9 @@ function Bar({
   const barClass = 'flex flex-col gap-1.5 px-2 pb-2';
 
   const renderChip = (entry: PaletteEntry) => {
+    if (entry.key === SERVERS_KEY) {
+      return <ServersChip key={entry.key} entry={entry} triggerRef={serversTriggerRef} />;
+    }
     /* The row keeps `entry.key` as its layout identity: the chip owns only its
        own content, so the wrapper carries the key. */
     if (entry.chip != null) {
@@ -396,7 +412,7 @@ function Bar({
             </span>
           ) : undefined
         }
-        onRemove={pinnedInactive ? entry.onUnpin : entry.onSelect}
+        onRemove={pinnedInactive ? () => entry.onPinChange?.(false) : entry.onSelect}
         removeLabel={
           pinnedInactive
             ? localize('com_ui_unpin')
@@ -449,6 +465,7 @@ function Bar({
           <Palette
             index={index}
             entries={entries}
+            retrySkills={retrySkills}
             disabled={disabled}
             dictating={dictating}
             onOpened={onPaletteOpen}
@@ -575,6 +592,14 @@ function Bar({
           )}
         </div>
       </div>
+      {serversEntry != null && (
+        <ServersCatalog
+          open={serversOpen}
+          onClose={closeServers}
+          entries={entries}
+          returnFocusRef={serversTriggerRef}
+        />
+      )}
       {mcpConfigProps && (
         <MCPConfigDialog
           {...mcpConfigProps}

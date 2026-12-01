@@ -7,14 +7,21 @@ import { cn } from '~/utils';
 
 type IconButtonVariantProps = {
   variant?:
-    'default' | 'primary' | 'secondary' | 'ghost' | 'row-action' | 'destructive' | 'submit' | null;
+    | 'default'
+    | 'primary'
+    | 'secondary'
+    | 'ghost'
+    | 'row-action'
+    | 'destructive'
+    | 'submit'
+    | null;
   size?: 'xs' | 'sm' | 'md' | 'lg' | 'theme' | null;
   shape?: 'round' | 'square' | 'control' | 'theme' | 'composer' | 'inset' | null;
 };
 
 const iconButtonVariants: (props?: IconButtonVariantProps & ClassProp) => string = cva(
   [
-    'inline-flex shrink-0 items-center justify-center text-text-primary transition-colors duration-theme-fast focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-focus-control focus-visible:ring-offset-2 focus-visible:ring-offset-surface-primary disabled:pointer-events-none disabled:opacity-50',
+    'min-h-theme-target min-w-theme-target inline-flex shrink-0 items-center justify-center text-text-primary transition-colors duration-theme-fast focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-focus-control focus-visible:ring-offset-2 focus-visible:ring-offset-surface-primary disabled:pointer-events-none disabled:opacity-50',
     disabledFillClasses,
   ],
   {
@@ -38,10 +45,10 @@ const iconButtonVariants: (props?: IconButtonVariantProps & ClassProp) => string
         ),
       },
       size: {
-        xs: 'size-6',
-        sm: 'size-8',
-        md: 'size-9',
-        lg: 'size-10',
+        xs: 'size-theme-icon-button-xs',
+        sm: 'size-theme-icon-button-sm',
+        md: 'size-theme-control',
+        lg: 'size-theme-button',
         theme: 'size-theme-control',
       },
       shape: {
@@ -65,8 +72,7 @@ const iconButtonVariants: (props?: IconButtonVariantProps & ClassProp) => string
 );
 
 export interface IconButtonProps
-  extends
-    Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'aria-label'>,
+  extends Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'aria-label'>,
     IconButtonVariantProps {
   label: string;
 }
