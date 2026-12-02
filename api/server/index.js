@@ -85,6 +85,7 @@ const { connectDb, indexSync } = require('~/db');
 const {
   updateAccessPermissions,
   sweepOrphanedPreviews,
+  markRoleMigration,
   getPartitionRole,
   getRoleByName,
   seedDatabase,
@@ -116,6 +117,7 @@ const {
 const { resumeAgentEventDetachedAction } = require('./services/Agents/detachedActionResume');
 const subscriptionRuns = require('./services/Events/reconcile');
 const redeliveries = require('./services/Events/redeliver');
+const renewals = require('./services/Events/renew');
 const { initializeScheduleEngine, recordExpiredScheduleApproval } = require('./services/Schedules');
 const { jwtLogin, ldapLogin, passportLogin } = require('~/strategies');
 const { startExpiredFileSweep } = require('./services/Files/process');
@@ -270,6 +272,11 @@ const startServer = async () => {
   }
 
   await runAsSystem(seedDatabase);
+  /* Agent event connections made before they were shared credentials get their owner and
+   * stay usable by their whole tenant. Awaited, so no delivery is refused for an unowned one. */
+  await require('./services/Events/sharing')
+    .migrate()
+    .catch((err) => logger.error('[events] connection owners could not be set', err));
   /* Recover stuck `status: 'pending'` records from a crash mid-render.
    * `runAsSystem` is required — `File` is tenant-isolated and strict
    * mode rejects unscoped queries. Lazy sweep in the preview endpoint
@@ -341,6 +348,7 @@ const startServer = async () => {
       appConfig,
       getRoleByName,
       updateAccessPermissions,
+      markRoleMigration,
       recordAuditEntry,
       getPartitionRole,
     });
@@ -634,6 +642,8 @@ const startServer = async () => {
       registerShutdownTask('subscription runs', subscriptionRuns.stop, { priority: 100 });
       redeliveries.initialize();
       registerShutdownTask('event redeliveries', redeliveries.stop, { priority: 100 });
+      renewals.initialize();
+      registerShutdownTask('event token renewals', renewals.stop, { priority: 100 });
       await initializeChannelFeedback();
       registerShutdownTask('channel feedback export', stopChannelFeedback, { priority: 100 });
       registerShutdownTask('channel authority cleanup', stopChannelCleanup, { priority: 100 });

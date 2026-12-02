@@ -1,7 +1,8 @@
 import { useRef, useState, useMemo } from 'react';
+import { Link } from 'react-router-dom';
 import * as Ariakit from '@ariakit/react';
 import { useTranslation } from 'react-i18next';
-import { Ellipsis, Pencil, ShieldCheck, Trash } from 'lucide-react';
+import { Ellipsis, FlaskConical, History, Pencil, ShieldCheck, Trash } from 'lucide-react';
 import {
   Chip,
   Label,
@@ -11,14 +12,31 @@ import {
   DropdownPopup,
   OGDialogTemplate,
 } from '@librechat/client';
-import type { ConnectionChoice, AgentEventType, Subscription } from 'librechat-data-provider';
+import type {
+  SubscriptionActors,
+  ConnectionChoice,
+  AgentEventType,
+  Subscription,
+} from 'librechat-data-provider';
 import type { MutableRefObject } from 'react';
+import {
+  CHAT_RUNS,
+  eventErrorLabel,
+  reasonLabels,
+  actorLabels,
+  eventLabels,
+  grantLabels,
+  groupWords,
+  runLabels,
+} from './labels';
 import { useEventGrant, useEventRuns, useEventSubscriptionMutations } from '~/data-provider/Events';
-import { eventErrorLabel, eventLabels, grantLabels, reasonLabels, runLabels } from './labels';
 import { getMessageTimestamp, rowActionClasses } from '~/utils';
+import { ConnectionLabel } from '~/components/Events/Provider';
 import { useClockFormat, useLocalize } from '~/hooks';
 import EventDialog from './EventDialog';
+import ActivityDialog from './Activity';
 import EventGrant from './EventGrant';
+import TestDialog from './Test';
 
 /** One subscription: what it listens for, whether it is on, and what its runs may use. */
 export default function EventCard({
@@ -26,18 +44,28 @@ export default function EventCard({
   subscription,
   connections,
   canWrite,
+  decided,
+  placeholders,
 }: {
   agentId: string;
   subscription: Subscription;
   connections: ConnectionChoice[];
   /** Whether the viewer may edit it, turn it on or off, and allow tools; deleting needs none. */
   canWrite: boolean;
+  /** The actor rules this deployment can hold an event to; every rule where it does not say. */
+  decided?: readonly SubscriptionActors[];
+  /** Whether the server fills in `{{field}}` placeholders in the instructions. */
+  placeholders?: boolean;
 }) {
   const localize = useLocalize();
   const { update, remove } = useEventSubscriptionMutations(agentId);
   const grant = useEventGrant(subscription.id);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [dialog, setDialog] = useState<'edit' | 'grant' | 'delete' | null>(null);
+  const [dialog, setDialog] = useState<'edit' | 'grant' | 'delete' | 'activity' | 'test' | null>(
+    null,
+  );
+  const activityRef = useRef<HTMLButtonElement | null>(null);
+  const testRef = useRef<HTMLButtonElement | null>(null);
   const editRef = useRef<HTMLButtonElement | null>(null);
   const grantRef = useRef<HTMLButtonElement | null>(null);
   const deleteRef = useRef<HTMLButtonElement | null>(null);
@@ -48,9 +76,29 @@ export default function EventCard({
     .join(', ');
   const grantState = grant.data ? grantLabels[grant.data.state] : undefined;
   const failure = [update, remove].find((mutation) => mutation.isError)?.error;
+  // A rule the deployment cannot decide lets no event through, so the card says it stands idle.
+  const undecided = decided != null && !decided.includes(subscription.actors);
 
   const items = useMemo(
     () => [
+      {
+        label: localize('com_ui_events_activity'),
+        onClick: () => setDialog('activity'),
+        icon: <History className="icon-sm text-text-primary me-2" aria-hidden="true" />,
+        ariaHasPopup: 'dialog' as const,
+        hideOnClick: false,
+        ref: activityRef,
+        render: (props: React.ButtonHTMLAttributes<HTMLButtonElement>) => <button {...props} />,
+      },
+      {
+        label: localize('com_ui_events_test'),
+        onClick: () => setDialog('test'),
+        icon: <FlaskConical className="icon-sm text-text-primary me-2" aria-hidden="true" />,
+        ariaHasPopup: 'dialog' as const,
+        hideOnClick: false,
+        ref: testRef,
+        render: (props: React.ButtonHTMLAttributes<HTMLButtonElement>) => <button {...props} />,
+      },
       {
         label: localize('com_ui_events_grant_title'),
         onClick: () => setDialog('grant'),
@@ -91,16 +139,16 @@ export default function EventCard({
   return (
     <li
       data-testid="event-card"
-      className="group hover:bg-surface-secondary rounded-lg px-2 py-1.5"
+      data-subscription={subscription.id}
+      tabIndex={-1}
+      className="group hover:bg-surface-secondary focus:ring-focus-subtle rounded-lg px-2 py-1.5 outline-hidden focus:ring-2"
     >
       <div className="flex items-center gap-2">
         <div className="flex min-w-0 flex-1 flex-col">
           <span className="text-text-primary truncate text-sm font-medium" title={name}>
             {name}
           </span>
-          <span className="text-text-secondary truncate text-xs">
-            {connection?.account ?? localize('com_ui_events_connection_gone')}
-          </span>
+          <ConnectionLabel connection={connection} className="text-text-secondary text-xs" />
         </div>
         <Switch
           checked={subscription.enabled}
@@ -132,10 +180,38 @@ export default function EventCard({
           items={items}
         />
       </div>
+      <p data-testid="event-group-summary" className="text-text-secondary mt-1 text-xs">
+        {localize(
+          groupWords(subscription.group?.by ?? 'event', connection?.provider ?? 'github').summary,
+        )}
+        {subscription.group?.only === true && (
+          <>
+            <span aria-hidden="true"> · </span>
+            {localize('com_ui_events_group_only_summary')}
+          </>
+        )}
+      </p>
       {grantState && (
         <div className="mt-1">
           <Chip tone="warning">{localize(grantState)}</Chip>
         </div>
+      )}
+      {undecided && (
+        <p data-testid="event-actors-undecided" className="text-text-secondary mt-1 text-xs">
+          {localize('com_ui_events_actors_undecided', {
+            0: localize(actorLabels[subscription.actors]),
+          })}
+        </p>
+      )}
+      {subscription.when != null && (
+        <p data-testid="event-conditions" className="text-text-secondary mt-1 text-xs">
+          {localize(
+            subscription.when.match === 'any'
+              ? 'com_ui_events_conditions_any'
+              : 'com_ui_events_conditions_all',
+            { count: subscription.when.rules.length },
+          )}
+        </p>
       )}
       <LastRun id={subscription.id} />
       {subscription.suspended != null && (
@@ -155,6 +231,8 @@ export default function EventCard({
           agentId={agentId}
           subscription={subscription}
           connections={connections}
+          decided={decided}
+          placeholders={placeholders}
           onOpenChange={(open) => !open && setDialog(null)}
           triggerRef={editRef}
         />
@@ -168,6 +246,18 @@ export default function EventCard({
           triggerRef={grantRef}
         />
       )}
+      <ActivityDialog
+        id={subscription.id}
+        open={dialog === 'activity'}
+        onOpenChange={(open) => !open && setDialog(null)}
+        triggerRef={activityRef}
+      />
+      <TestDialog
+        subscription={subscription}
+        open={dialog === 'test'}
+        onOpenChange={(open) => !open && setDialog(null)}
+        triggerRef={testRef}
+      />
       <DeleteEvent
         open={dialog === 'delete'}
         name={name}
@@ -182,6 +272,7 @@ export default function EventCard({
 /**
  * What the latest event did for a subscription: started a run, waits for the owner, was
  * skipped, or was refused before a run began, with when and, where the server kept one, why.
+ * A run that began leads to its conversation.
  */
 function LastRun({ id }: { id: string }) {
   const localize = useLocalize();
@@ -222,15 +313,27 @@ function LastRun({ id }: { id: string }) {
   // the full date and time are in the title.
   const fired = getMessageTimestamp(run.firedAt, i18n.language, hour12);
   const status = localize(runLabels[run.status]);
+  const conversation = CHAT_RUNS.has(run.status) ? run.conversationId : undefined;
   // Laid out as the Schedules card lays out a title and its trailing state: the time keeps
   // its own width and never breaks inside its phrase, and the status gives way by truncating,
   // with all of it in its title. The line holds for any status, time or panel width.
   return (
     <div data-testid="event-last-run" className={line}>
       <p className="flex items-baseline gap-1.5">
-        <span className="text-text-primary min-w-0 flex-1 truncate font-medium" title={status}>
-          {status}
-        </span>
+        {conversation ? (
+          <Link
+            to={`/c/${encodeURIComponent(conversation)}`}
+            title={status}
+            aria-label={`${status}: ${localize('com_ui_events_run_open')}`}
+            className="text-text-primary focus-visible:ring-text-primary min-w-0 flex-1 truncate rounded-sm font-medium hover:underline focus-visible:ring-2 focus-visible:outline-hidden"
+          >
+            {status}
+          </Link>
+        ) : (
+          <span className="text-text-primary min-w-0 flex-1 truncate font-medium" title={status}>
+            {status}
+          </span>
+        )}
         {fired != null && (
           <time dateTime={fired.iso} title={fired.absolute} className="shrink-0 whitespace-nowrap">
             {fired.relative}

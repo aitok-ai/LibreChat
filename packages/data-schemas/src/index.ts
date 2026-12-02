@@ -39,9 +39,18 @@ export { createTriggerRuns } from './methods/triggerRun';
 export type { TriggerRuns } from './methods/triggerRun';
 export { createConnections } from './methods/connection';
 export type {
+  Held,
+  Added,
+  Listed,
+  Rotated,
+  Retired,
+  Renewed,
+  Lapsing,
   Recorded,
+  SourceDraft,
   Connections,
   InstallState,
+  HeldCredentials,
   ConnectionRef,
   ConnectionBound,
   ConnectionBinding,
@@ -54,7 +63,24 @@ export type {
   SubscriptionWrite,
 } from './methods/subscription';
 export { createWatches } from './methods/watch';
-export type { Watches, WatchDraft, WatchAdd, WatchBounds } from './methods/watch';
+export type {
+  WatchClaimDraft,
+  WatchBounds,
+  WatchClaim,
+  WatchDraft,
+  WatchAdd,
+  Watches,
+} from './methods/watch';
+export { createEventLogs } from './methods/eventLog';
+export type {
+  EventLogs,
+  EventLogScope,
+  EventLogCursor,
+  EventLogEntry,
+  EventLogDraft,
+  EventLogDecision,
+  EventLogSettlement,
+} from './methods/eventLog';
 export type {
   ResponseOwner,
   ResponseStorage,

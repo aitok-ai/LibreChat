@@ -4,6 +4,8 @@ import type { Limits, Occurrence, Outcome } from '../occurrence';
 import type { GitHubSettings } from './settings';
 import { entries, read as readEvent } from './catalog';
 import { gitHubKey, resolveGitHub } from './settings';
+import { pullRequestLabel } from './watch';
+import { gitHubCallback } from './setup';
 import { openGitHub } from './source';
 import { isId } from '../item';
 
@@ -169,11 +171,18 @@ export const github: GitHub = {
   entries,
   /** A check suite reports on a commit, whoever pushed it. */
   actorless: ['github.check_suite.completed'],
+  /** A repository by GitHub's numeric id, which survives a rename; its name is the label. */
+  group: (occurrence, by) =>
+    by === 'repository' && occurrence.repo != null
+      ? { key: `github:repo:${occurrence.repo.id}`, label: occurrence.repo.name }
+      : null,
   installs: { of: installationOf, read: installation },
   verify,
   read: readEvent,
   parse,
   lifecycle,
+  callback: gitHubCallback,
+  reference: (input, settings) => pullRequestLabel(input, settings?.app.host),
   settings: resolveGitHub,
   key: gitHubKey,
   open: openGitHub,

@@ -11,7 +11,9 @@ import { runAsSystem } from '~/config/tenantContext';
 const EDITABLE = [
   'events',
   'filters',
+  'when',
   'target',
+  'group',
   'prompt',
   'actors',
   'bots',
@@ -103,6 +105,11 @@ export type Subscriptions = {
     threshold: number,
     at?: Date,
   ) => Promise<{ suspended: boolean }>;
+  /**
+   * How many subscriptions listen to a connection, every owner's, on or off. Like `match`, it
+   * reads the connection's own tenant whatever scope the caller is in.
+   */
+  count: (connection: Pick<Connection, 'id' | 'tenantId'>) => Promise<number>;
 };
 
 function view(row: SubscriptionRecord): Subscription {
@@ -114,7 +121,9 @@ function view(row: SubscriptionRecord): Subscription {
     agentId: row.agentId,
     events: row.events,
     ...(row.filters != null && { filters: row.filters }),
+    ...(row.when != null && { when: row.when }),
     target: row.target,
+    ...(row.group != null && { group: row.group }),
     prompt: row.prompt,
     actors: row.actors,
     bots: row.bots,
@@ -160,7 +169,9 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
       agentId: draft.agentId,
       events: draft.events,
       filters: draft.filters,
+      when: draft.when,
       target: draft.target,
+      group: draft.group,
       prompt: draft.prompt,
       actors: draft.actors,
       bots: draft.bots,
@@ -330,5 +341,16 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
     return { suspended: modifiedCount === 1 };
   }
 
-  return { create, get, list, update, remove, purge, match, take, tally };
+  async function count(connection: Pick<Connection, 'id' | 'tenantId'>): Promise<number> {
+    return runAsSystem(() =>
+      Model.countDocuments({
+        connection: connection.id,
+        ...(connection.tenantId
+          ? { tenantId: connection.tenantId }
+          : tenantPartitionFilter('Subscription count')),
+      }),
+    );
+  }
+
+  return { create, get, list, update, remove, purge, match, take, tally, count };
 }

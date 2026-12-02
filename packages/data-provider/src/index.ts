@@ -72,6 +72,7 @@ export * from './types/subagents';
 export * from './types/background';
 export * from './types/pullRequest';
 export * from './types/eventTypes';
+export * from './events/fields';
 export * from './types/queuedTurns';
 /* access permissions */
 export * from './accessPermissions';
@@ -135,3 +136,5 @@ export * from './subagentGraphs';
 export * from './codeSetup';
 
 export * from './agents/references';
+
+export * from './compactionHistory';

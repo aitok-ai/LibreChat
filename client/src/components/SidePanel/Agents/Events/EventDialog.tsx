@@ -1,9 +1,4 @@
-import { useId, useMemo, useState } from 'react';
-import {
-  SUBSCRIPTION_WINDOW_MAX_MS,
-  subscriptionActors,
-  AGENT_EVENT_TYPES,
-} from 'librechat-data-provider';
+import { useId, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Input,
@@ -17,26 +12,56 @@ import {
   ControlCombobox,
   OGDialogTemplate,
 } from '@librechat/client';
+import {
+  SUBSCRIPTION_WINDOW_MAX_MS,
+  subscriptionFilterKeys,
+  refusedPlaceholders,
+  subscriptionActors,
+  AGENT_EVENT_TYPES,
+} from 'librechat-data-provider';
 import type {
+  SubscriptionFilterKey,
+  SubscriptionGroupBy,
   SubscriptionFilters,
   SubscriptionActors,
   SubscriptionWindow,
+  SubscriptionShape,
+  SubscriptionGroup,
+  SubscriptionWhen,
   ConnectionChoice,
   AgentEventType,
   Subscription,
 } from 'librechat-data-provider';
 import type { MutableRefObject } from 'react';
-import { useEventSubscriptionMutations } from '~/data-provider/Events';
-import { actorLabels, eventErrorLabel, eventLabels } from './labels';
+import type { TranslationKeys } from '~/hooks';
+import {
+  groupWords,
+  actorLabels,
+  eventLabels,
+  filterNotes,
+  filterLabels,
+  eventErrorLabel,
+} from './labels';
+import { ConnectionLabel, ProviderIcon, useConnectionText } from '~/components/Events/Provider';
+import { useEventSubscriptionMutations, useEventRuleLimit } from '~/data-provider/Events';
+import Conditions, { draftFrom, whenFrom } from './Conditions';
+import Placeholders from './Placeholders';
 import { useLocalize } from '~/hooks';
 
-type FilterKey = keyof SubscriptionFilters;
-const filterKeys: FilterKey[] = ['repositories', 'branches', 'labels'];
-const filterLabels = {
-  repositories: 'com_ui_events_filter_repositories',
-  branches: 'com_ui_events_filter_branches',
-  labels: 'com_ui_events_filter_labels',
-} as const;
+/**
+ * What the dialog offers where the server does not say what a connection's subscriptions may
+ * set: what it offered before servers said, a repository host's settings.
+ */
+const ASSUMED: SubscriptionShape = {
+  filters: ['repositories', 'branches', 'labels'],
+  actors: [...subscriptionActors],
+  bots: true,
+  window: true,
+  watch: true,
+};
+
+/** The text of every filter field, rendered or not. */
+type FilterText = Record<SubscriptionFilterKey, string>;
 
 /** A comma-separated field as the list it stands for. */
 const list = (text: string): string[] =>
@@ -49,17 +74,26 @@ const list = (text: string): string[] =>
 const shown = (values?: string[]) => values?.join(', ') ?? '';
 
 /**
- * The filters the fields stand for. A field the owner left as it was keeps the stored list
- * unchanged, so a value that holds a comma is not split by a save that never touched it.
+ * The filters the fields stand for. Only the dimensions in `rendered` are read from their
+ * fields; every other dimension the subscription stores is kept as it is, so a save never
+ * drops a filter the dialog does not show. A field the owner left as it was keeps the stored
+ * list unchanged too, so a value that holds a comma is not split by a save that never touched
+ * it.
  */
 export function filtersFrom(
-  text: Record<FilterKey, string>,
+  text: Partial<FilterText>,
+  rendered: readonly SubscriptionFilterKey[],
   stored?: SubscriptionFilters,
 ): SubscriptionFilters | null {
   const filters: SubscriptionFilters = {};
-  for (const key of filterKeys) {
+  for (const key of subscriptionFilterKeys) {
     const kept = stored?.[key];
-    const values = kept && text[key] === shown(kept) ? kept : list(text[key]);
+    if (!rendered.includes(key)) {
+      if (kept?.length) filters[key] = kept;
+      continue;
+    }
+    const field = text[key] ?? '';
+    const values = kept && field === shown(kept) ? kept : list(field);
     if (values.length) filters[key] = values;
   }
   return Object.keys(filters).length ? filters : null;
@@ -94,12 +128,99 @@ export function windowFrom(
   return ms <= SUBSCRIPTION_WINDOW_MAX_MS ? { ms } : undefined;
 }
 
+/**
+ * The actor rules the dialog offers: those the deployment can decide, in their usual order,
+ * and the one the subscription stores even where it cannot. Every rule while the deployment
+ * has not said which it decides.
+ */
+export function offeredRules(
+  decided: readonly SubscriptionActors[] | undefined,
+  stored?: SubscriptionActors,
+): SubscriptionActors[] {
+  return subscriptionActors.filter(
+    (rule) => decided == null || decided.includes(rule) || rule === stored,
+  );
+}
+
+/** The rule a new subscription starts on: write access, or the first one offered. */
+function firstRule(accepted: readonly SubscriptionActors[] | undefined): SubscriptionActors {
+  return accepted == null || accepted.includes('write') ? 'write' : (accepted[0] ?? 'write');
+}
+
+/**
+ * The actor rules a connection's subscriptions accept, held to those the deployment can
+ * decide where it says which; every rule the connection accepts where it does not.
+ */
+export function acceptedRules(
+  shape: SubscriptionShape,
+  decided: readonly SubscriptionActors[] | undefined,
+): SubscriptionActors[] {
+  return decided == null ? shape.actors : shape.actors.filter((rule) => decided.includes(rule));
+}
+
 type Fields = Pick<Subscription, 'events' | 'prompt' | 'actors' | 'bots' | 'watch'> & {
   filters: SubscriptionFilters | null;
   window: SubscriptionWindow | null;
+  when: SubscriptionWhen | null;
+  group?: SubscriptionGroup | null;
 };
 
+/**
+ * How a subscription's runs are grouped before the owner picks: a new one the provider's
+ * first grouping, and a stored one what it stores, which for one stored before grouping is one
+ * conversation per event, as it runs.
+ */
+export function groupedBy(
+  offered: readonly SubscriptionGroupBy[],
+  subscription?: Pick<Subscription, 'group'>,
+): SubscriptionGroupBy {
+  if (subscription == null) return offered[0] ?? 'event';
+  return subscription.group?.by ?? 'event';
+}
+
+/**
+ * The grouping a save stands for, or `undefined` where the server offers none, which then is
+ * neither shown nor sent. A grouping the owner did not pick keeps what is stored, even one the
+ * dialog cannot name, so a save that never touched it does not rewrite it.
+ */
+export function groupFrom(
+  offered: readonly SubscriptionGroupBy[] | undefined,
+  picked: SubscriptionGroupBy | undefined,
+  only: boolean,
+  subscription?: Pick<Subscription, 'group'>,
+): SubscriptionGroup | undefined {
+  if (offered == null || offered.length === 0) return undefined;
+  const preferred = picked ?? groupedBy(offered, subscription);
+  // A new subscription's choice its connection does not offer, as after picking another
+  // connection, gives way to the first one it does.
+  const by = subscription == null && !offered.includes(preferred) ? offered[0] : preferred;
+  return only ? { by, only: true } : { by };
+}
+
 const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+/** Filters with their dimensions in one order, so the same filters always compare equal. */
+const ordered = (filters?: SubscriptionFilters | null) =>
+  filters == null
+    ? null
+    : Object.fromEntries(
+        subscriptionFilterKeys.flatMap((key) => (filters[key] ? [[key, filters[key]]] : [])),
+      );
+
+/**
+ * Conditions in one form whatever order their keys and rules were stored in: how they match,
+ * and each rule's field, comparison and value. Two that hold for the same events compare equal,
+ * so a save that changed none of them does not send them, which would leave the grant behind.
+ */
+const canonical = (when?: SubscriptionWhen | null) =>
+  when == null
+    ? null
+    : {
+        match: when.match,
+        rules: when.rules
+          .map(({ field, op, value }) => JSON.stringify([field, op, value ?? null]))
+          .sort(),
+      };
 
 /** The fields an edit changes, or `null` when it changes none. */
 export function changes(current: Subscription, next: Fields): Partial<Fields> | null {
@@ -109,8 +230,13 @@ export function changes(current: Subscription, next: Fields): Partial<Fields> | 
   if (current.actors !== next.actors) patch.actors = next.actors;
   if (current.bots !== next.bots) patch.bots = next.bots;
   if (current.watch !== next.watch) patch.watch = next.watch;
-  if (!same(current.filters, next.filters)) patch.filters = next.filters;
+  if (!same(ordered(current.filters), ordered(next.filters))) patch.filters = next.filters;
   if (!same(current.window, next.window)) patch.window = next.window;
+  if (!same(canonical(current.when), canonical(next.when))) patch.when = next.when;
+  // A stored subscription with no grouping has one conversation per event, and the dialog
+  // shows it as such: saving that unchanged writes nothing.
+  const grouped = current.group ?? { by: 'event' };
+  if (next.group != null && !same(grouped, next.group)) patch.group = next.group;
   return Object.keys(patch).length ? patch : null;
 }
 
@@ -119,6 +245,8 @@ export default function EventDialog({
   agentId,
   subscription,
   connections,
+  decided,
+  placeholders = false,
   onOpenChange,
   triggerRef,
 }: {
@@ -126,6 +254,10 @@ export default function EventDialog({
   /** Absent, a new one is made. */
   subscription?: Subscription;
   connections: ConnectionChoice[];
+  /** The actor rules this deployment can hold an event to; every rule where it does not say. */
+  decided?: readonly SubscriptionActors[];
+  /** Whether the server fills in `{{field}}` placeholders; one that does not keeps them. */
+  placeholders?: boolean;
   onOpenChange: (open: boolean) => void;
   triggerRef: MutableRefObject<HTMLButtonElement | null>;
 }) {
@@ -138,45 +270,104 @@ export default function EventDialog({
   );
   const [events, setEvents] = useState<string[]>(subscription?.events ?? []);
   const [prompt, setPrompt] = useState(subscription?.prompt ?? '');
-  const [actors, setActors] = useState<SubscriptionActors>(subscription?.actors ?? 'write');
+  const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const [picked, setPicked] = useState<SubscriptionActors | undefined>(subscription?.actors);
   const [bots, setBots] = useState(subscription?.bots ?? false);
   const [watch, setWatch] = useState(subscription?.watch ?? false);
   const [wait, setWait] = useState(() => seconds(subscription?.window));
-  const [filters, setFilters] = useState<Record<FilterKey, string>>(() => ({
-    repositories: shown(subscription?.filters?.repositories),
-    branches: shown(subscription?.filters?.branches),
-    labels: shown(subscription?.filters?.labels),
-  }));
+  const [conditions, setConditions] = useState(() => draftFrom(subscription?.when));
+  const limit = useEventRuleLimit(agentId);
+  const [by, setBy] = useState<SubscriptionGroupBy | undefined>();
+  const [only, setOnly] = useState(subscription?.group?.only === true);
+  const [filters, setFilters] = useState<FilterText>(
+    () =>
+      Object.fromEntries(
+        subscriptionFilterKeys.map((key) => [key, shown(subscription?.filters?.[key])]),
+      ) as FilterText,
+  );
 
-  const provider = connections.find((choice) => choice.id === connection)?.provider ?? 'github';
+  const choice = connections.find((option) => option.id === connection);
+  const provider = choice?.provider ?? 'github';
+  // What a subscription on the chosen connection may set, as the server says. Nothing else is
+  // offered, so a save is never one the server refuses for its provider.
+  const shape = choice?.shape ?? ASSUMED;
   const offered = useMemo(
     () => AGENT_EVENT_TYPES.filter((type) => type.startsWith(`${provider}.`)),
     [provider],
   );
+  const text = useConnectionText();
+  // Each connection is named with its provider, so a GitHub account, a Linear workspace and a
+  // webhook source of the same name are told apart.
   const items = useMemo(
-    () => connections.map((choice) => ({ label: choice.account, value: choice.id })),
-    [connections],
+    () =>
+      connections.map((option) => ({
+        label: text(option),
+        value: option.id,
+        icon: <ProviderIcon provider={option.provider} />,
+      })),
+    [connections, text],
   );
-  const span = windowFrom(wait, subscription?.window);
+  // A rule the deployment cannot decide starts no run, so it is not offered as a choice. One a
+  // subscription already stores stays, selected, with a note: the owner sees what is stored
+  // and can move off it, and saving another field does not change it behind their back.
+  const accepted = acceptedRules(shape, decided);
+  const rules = offeredRules(accepted, subscription?.actors);
+  // A choice the chosen connection does not accept, as after picking another connection,
+  // gives way to the first rule it does.
+  const actors = picked != null && rules.includes(picked) ? picked : firstRule(accepted);
+  const undecided = decided != null && !decided.includes(actors);
+  // A setting the provider refuses is neither shown nor sent: a new subscription leaves it
+  // off, and an edit leaves what is stored.
+  const span = shape.window
+    ? windowFrom(wait, subscription?.window)
+    : (subscription?.window ?? null);
+  // Instructions that place a text field are refused by a server that fills fields in.
+  const refused = placeholders && refusedPlaceholders(prompt, provider).length > 0;
+  // Conditions are offered only where the server says it holds them: one that does not know
+  // them refuses a subscription that sets any. Where they are not offered, what is stored stays.
+  const conditional = shape.conditions === true;
+  const when = conditional ? whenFrom(conditions, events) : (subscription?.when ?? null);
+  // A server that offers no grouping predates it: nothing about it is shown or sent.
+  const groups = shape.groups;
+  const group = groupFrom(groups, by, only, subscription);
   const ready =
-    connection !== '' && events.length > 0 && prompt.trim() !== '' && span !== undefined;
+    connection !== '' &&
+    events.length > 0 &&
+    prompt.trim() !== '' &&
+    span !== undefined &&
+    !refused &&
+    when !== undefined;
+
+  /** Puts a placeholder where the caret is, or over the selection, and keeps the caret after it. */
+  const insert = (placeholder: string) => {
+    const field = promptRef.current;
+    const start = field?.selectionStart ?? prompt.length;
+    const end = field?.selectionEnd ?? prompt.length;
+    setPrompt(prompt.slice(0, start) + placeholder + prompt.slice(end));
+    requestAnimationFrame(() => {
+      field?.focus();
+      field?.setSelectionRange(start + placeholder.length, start + placeholder.length);
+    });
+  };
 
   const save = () => {
-    if (!ready || span === undefined || mutation.isLoading) return;
+    if (!ready || span === undefined || when === undefined || mutation.isLoading) return;
     const fields = {
       events,
       prompt: prompt.trim(),
       actors,
-      bots,
-      watch,
+      bots: shape.bots ? bots : (subscription?.bots ?? false),
+      watch: shape.watch ? watch : (subscription?.watch ?? false),
     };
     const onSuccess = () => onOpenChange(false);
     if (subscription) {
       // Only what changed is sent: any edit but turning it off or on leaves the grant behind.
       const patch = changes(subscription, {
         ...fields,
-        filters: filtersFrom(filters, subscription.filters),
+        filters: filtersFrom(filters, shape.filters, subscription.filters),
         window: span,
+        when,
+        group,
       });
       if (!patch) {
         onSuccess();
@@ -188,7 +379,7 @@ export default function EventDialog({
       );
       return;
     }
-    const chosen = filtersFrom(filters);
+    const chosen = filtersFrom(filters, shape.filters);
     create.mutate(
       {
         ...fields,
@@ -196,6 +387,8 @@ export default function EventDialog({
         agentId,
         ...(chosen && { filters: chosen }),
         ...(span && { window: span }),
+        ...(when && { when }),
+        ...(group != null && { group }),
       },
       { onSuccess },
     );
@@ -226,8 +419,7 @@ export default function EventDialog({
               <Label htmlFor={`${id}-connection`}>{localize('com_ui_events_connection')}</Label>
               {subscription ? (
                 <p id={`${id}-connection`} className="text-text-primary text-sm">
-                  {items.find((item) => item.value === connection)?.label ??
-                    localize('com_ui_events_connection_gone')}
+                  <ConnectionLabel connection={choice} />
                 </p>
               ) : (
                 <ControlCombobox
@@ -268,6 +460,7 @@ export default function EventDialog({
             <div className="space-y-2">
               <Label htmlFor={`${id}-prompt`}>{localize('com_ui_events_prompt')}</Label>
               <Textarea
+                ref={promptRef}
                 id={`${id}-prompt`}
                 value={prompt}
                 rows={4}
@@ -277,6 +470,15 @@ export default function EventDialog({
               <p id={`${id}-prompt-note`} className="text-text-secondary text-xs">
                 {localize('com_ui_events_prompt_note')}
               </p>
+              {placeholders && (
+                <Placeholders
+                  menuId={`${id}-fields`}
+                  provider={provider}
+                  events={events}
+                  prompt={prompt}
+                  onInsert={insert}
+                />
+              )}
             </div>
             <div className="space-y-2">
               <span id={`${id}-actors`} className="text-sm font-medium">
@@ -285,79 +487,151 @@ export default function EventDialog({
               <Radio
                 aria-labelledby={`${id}-actors`}
                 value={actors}
-                onChange={(value) => setActors(value as SubscriptionActors)}
-                options={subscriptionActors.map((value) => ({
+                onChange={(value) => setPicked(value as SubscriptionActors)}
+                options={rules.map((value) => ({
                   value,
                   label: localize(actorLabels[value]),
                 }))}
                 wrap
               />
-              <div className="flex items-center gap-2">
-                <Checkbox
-                  id={`${id}-bots`}
-                  checked={bots}
-                  aria-labelledby={`${id}-bots-label`}
-                  onCheckedChange={(checked) => setBots(checked === true)}
-                />
-                <Label id={`${id}-bots-label`} htmlFor={`${id}-bots`} className="text-sm">
-                  {localize('com_ui_events_bots')}
-                </Label>
-              </div>
-              <div className="flex items-center gap-2">
-                <Checkbox
-                  id={`${id}-watch`}
-                  checked={watch}
-                  aria-labelledby={`${id}-watch-label`}
-                  onCheckedChange={(checked) => setWatch(checked === true)}
-                />
-                <Label id={`${id}-watch-label`} htmlFor={`${id}-watch`} className="text-sm">
-                  {localize('com_ui_events_allow_watch')}
-                </Label>
-              </div>
-            </div>
-            <fieldset className="space-y-2">
-              <legend className="text-sm font-medium">{localize('com_ui_events_filters')}</legend>
-              {filterKeys.map((key) => (
-                <div key={key} className="space-y-1">
-                  <Label htmlFor={`${id}-${key}`} className="text-xs">
-                    {localize(filterLabels[key])}
-                  </Label>
-                  <Input
-                    id={`${id}-${key}`}
-                    value={filters[key]}
-                    onChange={(event) =>
-                      setFilters((current) => ({ ...current, [key]: event.target.value }))
-                    }
+              {undecided && (
+                <p data-testid="event-actors-note" className="text-text-secondary text-xs">
+                  {localize('com_ui_events_actors_undecided', {
+                    0: localize(actorLabels[actors]),
+                  })}
+                </p>
+              )}
+              {shape.bots && (
+                <div className="flex items-center gap-2">
+                  <Checkbox
+                    id={`${id}-bots`}
+                    checked={bots}
+                    aria-labelledby={`${id}-bots-label`}
+                    onCheckedChange={(checked) => setBots(checked === true)}
                   />
+                  <Label id={`${id}-bots-label`} htmlFor={`${id}-bots`} className="text-sm">
+                    {localize('com_ui_events_bots')}
+                  </Label>
                 </div>
-              ))}
-              <p className="text-text-secondary text-xs">
-                {localize('com_ui_events_filters_note')}
-              </p>
-            </fieldset>
-            <div className="space-y-2">
-              <Label htmlFor={`${id}-window`}>{localize('com_ui_events_window')}</Label>
-              <div className="flex items-center gap-2">
-                <Input
-                  id={`${id}-window`}
-                  // Text, not a number field: that one reports text it cannot read as empty,
-                  // which here would clear the window, and refuses a step it was not given.
-                  type="text"
-                  inputMode="decimal"
-                  value={wait}
-                  className="w-28"
-                  onChange={(event) => setWait(event.target.value)}
-                  aria-invalid={span === undefined}
-                  aria-describedby={`${id}-window-unit ${id}-window-note`}
-                />
-                <span id={`${id}-window-unit`} className="text-text-secondary text-sm">
-                  {localize('com_ui_events_window_unit')}
-                </span>
-              </div>
-              <p id={`${id}-window-note`} className="text-text-secondary text-xs">
-                {localize('com_ui_events_window_note')}
-              </p>
+              )}
+              {shape.watch && (
+                <div className="flex items-center gap-2">
+                  <Checkbox
+                    id={`${id}-watch`}
+                    checked={watch}
+                    aria-labelledby={`${id}-watch-label`}
+                    onCheckedChange={(checked) => setWatch(checked === true)}
+                  />
+                  <Label id={`${id}-watch-label`} htmlFor={`${id}-watch`} className="text-sm">
+                    {localize('com_ui_events_allow_watch')}
+                  </Label>
+                </div>
+              )}
             </div>
+            {groups != null && group != null && (
+              <fieldset
+                data-testid="event-group"
+                className="space-y-2"
+                aria-describedby={`${id}-group-note`}
+              >
+                <legend className="text-sm font-medium">{localize('com_ui_events_group')}</legend>
+                <span id={`${id}-group-by`} className="text-text-secondary text-xs">
+                  {localize('com_ui_events_group_by')}
+                </span>
+                <Radio
+                  aria-labelledby={`${id}-group-by`}
+                  value={group.by}
+                  onChange={(value) => setBy(value as SubscriptionGroupBy)}
+                  options={groups.map((value) => ({
+                    value,
+                    label: localize(groupWords(value, provider).label),
+                  }))}
+                  wrap
+                />
+                {/* A stored grouping the dialog cannot name is kept, with no words for it. */}
+                {groups.includes(group.by) && (
+                  <p id={`${id}-group-note`} className="text-text-secondary text-xs">
+                    {localize(groupWords(group.by, provider).note)}
+                  </p>
+                )}
+                <div className="flex items-center gap-2">
+                  <Checkbox
+                    id={`${id}-only`}
+                    checked={only}
+                    aria-labelledby={`${id}-only-label`}
+                    onCheckedChange={(checked) => setOnly(checked === true)}
+                  />
+                  <Label id={`${id}-only-label`} htmlFor={`${id}-only`} className="text-sm">
+                    {localize('com_ui_events_group_only')}
+                  </Label>
+                </div>
+              </fieldset>
+            )}
+            {shape.filters.length > 0 && (
+              <fieldset className="space-y-2">
+                <legend className="text-sm font-medium">{localize('com_ui_events_filters')}</legend>
+                {shape.filters.map((key) => {
+                  const note: TranslationKeys | undefined = filterNotes[key];
+                  return (
+                    <div key={key} className="space-y-1">
+                      <Label htmlFor={`${id}-${key}`} className="text-xs">
+                        {localize(filterLabels[key])}
+                      </Label>
+                      <Input
+                        id={`${id}-${key}`}
+                        value={filters[key]}
+                        onChange={(event) =>
+                          setFilters((current) => ({ ...current, [key]: event.target.value }))
+                        }
+                        aria-describedby={note ? `${id}-${key}-note` : undefined}
+                      />
+                      {note && (
+                        <p id={`${id}-${key}-note`} className="text-text-secondary text-xs">
+                          {localize(note)}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
+                <p className="text-text-secondary text-xs">
+                  {localize('com_ui_events_filters_note')}
+                </p>
+              </fieldset>
+            )}
+            {conditional && (
+              <Conditions
+                id={`${id}-conditions`}
+                events={events}
+                draft={conditions}
+                onChange={setConditions}
+                limit={limit}
+              />
+            )}
+            {shape.window && (
+              <div className="space-y-2">
+                <Label htmlFor={`${id}-window`}>{localize('com_ui_events_window')}</Label>
+                <div className="flex items-center gap-2">
+                  <Input
+                    id={`${id}-window`}
+                    // Text, not a number field: that one reports text it cannot read as empty,
+                    // which here would clear the window, and refuses a step it was not given.
+                    type="text"
+                    inputMode="decimal"
+                    value={wait}
+                    className="w-28"
+                    onChange={(event) => setWait(event.target.value)}
+                    aria-invalid={span === undefined}
+                    aria-describedby={`${id}-window-unit ${id}-window-note`}
+                  />
+                  <span id={`${id}-window-unit`} className="text-text-secondary text-sm">
+                    {localize('com_ui_events_window_unit')}
+                  </span>
+                </div>
+                <p id={`${id}-window-note`} className="text-text-secondary text-xs">
+                  {localize('com_ui_events_window_note')}
+                </p>
+              </div>
+            )}
             {subscription && (
               <p className="text-text-secondary text-xs">{localize('com_ui_events_edit_note')}</p>
             )}

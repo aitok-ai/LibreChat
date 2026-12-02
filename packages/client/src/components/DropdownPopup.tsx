@@ -2,11 +2,15 @@ import React, { useEffect } from 'react';
 import * as Ariakit from '@ariakit/react';
 import type * as t from '~/common';
 import { usePopoverZIndex } from './OriginalDialog';
+import useHeldEscape from '~/hooks/useHeldEscape';
 import { cn, disabledInkClasses } from '~/utils';
 import useRemScale from '~/hooks/useRemScale';
 import './Dropdown.css';
 
+export const dropdownItemSpacing = 'gap-2 px-3 py-3.5 md:px-2.5 md:py-2';
+
 interface DropdownProps {
+  children?: React.ReactNode;
   keyPrefix?: string;
   trigger: React.ReactNode;
   items: t.MenuItemProps[];
@@ -76,6 +80,7 @@ const DropdownPopup: React.FC<DropdownProps> = ({
 
 const Menu: React.FC<MenuProps> = ({
   items,
+  children,
   menuId,
   keyPrefix,
   className,
@@ -95,6 +100,9 @@ const Menu: React.FC<MenuProps> = ({
 }) => {
   const menu = Ariakit.useMenuContext();
   const zIndex = usePopoverZIndex();
+  /** Inside an `OGDialog`, Escape closes the menu (and any menu it opened from), as Ariakit does
+   *  everywhere else, and the dialog stays open for the next one. */
+  useHeldEscape(menu, menu?.hideAll);
   /** An item with an id is keyed by it, so a focused row stays the same element when items are added
    *  before it. A missing or repeated id falls back to the position, which cannot collide. */
   const seenIds = new Set<string>();
@@ -141,7 +149,8 @@ const Menu: React.FC<MenuProps> = ({
         key={itemKey(item, index)}
         id={item.id}
         className={cn(
-          'group text-text-primary hover:bg-surface-hover focus:bg-surface-hover flex w-full cursor-pointer items-center gap-2 rounded-lg px-3 py-3.5 text-sm outline-hidden md:px-2.5 md:py-2',
+          'group text-text-primary hover:bg-surface-hover focus:bg-surface-hover flex w-full cursor-pointer items-center rounded-lg text-sm outline-hidden',
+          dropdownItemSpacing,
           disabledInkClasses,
           itemClassName,
           item.className,
@@ -215,6 +224,7 @@ const Menu: React.FC<MenuProps> = ({
       {items
         .filter((item) => item.show !== false)
         .map((item, index) => renderItem(item, index, menuId))}
+      {children}
     </Ariakit.Menu>
   );
 };
@@ -244,7 +254,8 @@ const SubMenuItem: React.FC<{
           MenuButton it is not part of the parent menu's arrow-key order. */}
       <Ariakit.MenuItem
         className={cn(
-          'group text-text-primary hover:bg-surface-hover focus:bg-surface-hover flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-3 py-3.5 text-sm outline-hidden md:px-2.5 md:py-2',
+          'group text-text-primary hover:bg-surface-hover focus:bg-surface-hover flex w-full cursor-pointer items-center justify-between rounded-lg text-sm outline-hidden',
+          dropdownItemSpacing,
           disabledInkClasses,
           itemClassName,
         )}
@@ -269,7 +280,7 @@ const SubMenuItem: React.FC<{
       <Menu
         items={subItems}
         menuId={menuId}
-        gutter={14 * remScale}
+        gutter={(item.subMenuGutter ?? 14) * remScale}
         portal={true}
         hideAll={hideSubmenuAndParents}
         style={{ maxHeight: 'min(24rem, var(--popover-available-height, 24rem))' }}
