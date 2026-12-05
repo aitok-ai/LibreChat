@@ -9,8 +9,10 @@ import type {
   SubscriptionActors,
   AgentEventType,
   RunGrantView,
+  SubscriptionRunReply,
 } from 'librechat-data-provider';
 import type { TranslationKeys } from '~/hooks';
+import { hookRefusal, needLabels } from '~/components/Events/needs';
 
 /**
  * The words for one grouping on one provider: what an option reads as, the sentence that says
@@ -66,10 +68,15 @@ export const eventLabels: Record<AgentEventType, TranslationKeys> = {
   'github.issue_comment.created': 'com_ui_events_type_comment',
   'github.check_suite.completed': 'com_ui_events_type_checks',
   'github.pull_request.closed': 'com_ui_events_type_closed',
+  'github.issues.opened': 'com_ui_events_type_github_issue_opened',
+  'github.issues.reopened': 'com_ui_events_type_github_issue_reopened',
+  'github.issues.commented': 'com_ui_events_type_issue_comment',
   'webhook.received': 'com_ui_events_type_webhook',
   'linear.issue.create': 'com_ui_events_type_issue_created',
   'linear.issue.update': 'com_ui_events_type_issue_updated',
   'linear.comment.create': 'com_ui_events_type_issue_comment',
+  'linear.agent_session.created': 'com_ui_events_type_session_created',
+  'linear.agent_session.prompted': 'com_ui_events_type_session_prompted',
 };
 
 /** Each filter dimension's field, as an owner reads it. */
@@ -257,6 +264,7 @@ export const skipLabels: Record<string, TranslationKeys> = {
 
 export const reasonLabels: Record<string, TranslationKeys> = {
   binding_mismatch: 'com_ui_events_reason_changed',
+  project_unavailable: 'com_ui_events_project_unavailable',
   provider_missing: 'com_ui_events_reason_connection',
   rbac_denied: 'com_ui_events_reason_access',
   dependency_unavailable: 'com_ui_events_reason_unavailable',
@@ -271,12 +279,64 @@ const errorLabels: Record<string, TranslationKeys> = {
   subscription_placeholder: 'com_ui_events_error_placeholder',
   subscription_not_found: 'com_ui_events_error_not_found',
   subscription_conflict: 'com_ui_events_error_conflict',
+  project_unavailable: 'com_ui_events_project_unavailable',
+  project_selection_unavailable: 'com_ui_events_project_selection_unavailable',
   agent_unavailable: 'com_ui_events_error_agent',
   connection_not_found: 'com_ui_events_error_connection',
+  subscription_repositories: 'com_ui_events_error_repositories',
+  subscription_hooks: 'com_ui_events_error_hooks',
+  connection_unavailable: 'com_ui_events_error_connection_unavailable',
 };
 
 /** Only the server's stable codes are shown; its text never is. */
 export function eventErrorLabel(error: unknown): TranslationKeys {
   const code = isAxiosError<{ code?: unknown }>(error) ? error.response?.data?.code : undefined;
   return (typeof code === 'string' && errorLabels[code]) || 'com_ui_events_error';
+}
+
+/**
+ * A refused request in words. A `subscription_hooks` refusal that names its repository or
+ * organization, and what the token lacks there, says both; any other reads by its code alone.
+ */
+export function eventErrorMessage(
+  error: unknown,
+  localize: (key: TranslationKeys, values?: Record<string, string | number>) => string,
+): string {
+  const data = isAxiosError<{ code?: unknown; detail?: unknown }>(error)
+    ? error.response?.data
+    : undefined;
+  const refusal = data?.code === 'subscription_hooks' ? hookRefusal(data.detail) : null;
+  if (refusal?.need != null) {
+    return localize('com_ui_events_error_hooks_need', {
+      0: refusal.target,
+      1: localize(needLabels[refusal.need]),
+    });
+  }
+  if (refusal != null) {
+    return localize('com_ui_events_error_hooks_target', { 0: refusal.target });
+  }
+  return localize(eventErrorLabel(error));
+}
+
+/** How posting a run's answer back went, as its owner reads it. An unknown code reads plainly. */
+export function replyLabel(reply: SubscriptionRunReply): TranslationKeys {
+  if (reply.code === 'stopped') return 'com_ui_events_reply_stopped';
+  if (reply.status === 'sent') return 'com_ui_events_reply_sent';
+  if (reply.status === 'sending') return 'com_ui_events_reply_sending';
+  switch (reply.code) {
+    case 'reply_forbidden':
+      return 'com_ui_events_reply_failed_forbidden';
+    case 'reply_missing':
+      return 'com_ui_events_reply_failed_missing';
+    case 'reply_limited':
+      return 'com_ui_events_reply_failed_limited';
+    case 'reply_unavailable':
+      return 'com_ui_events_reply_failed_unavailable';
+    case 'reply_empty':
+      return 'com_ui_events_reply_failed_empty';
+    case 'run_failed':
+      return 'com_ui_events_reply_failed_run';
+    default:
+      return 'com_ui_events_reply_failed_generic';
+  }
 }

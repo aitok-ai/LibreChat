@@ -25,6 +25,7 @@ import type {
   Usage,
 } from './types';
 import type { UsageMetadata } from '~/stream/interfaces/IJobStore';
+import type { McpServerNameResolveContext } from '../mcpIdentity';
 import type { TextContentFragment } from '~/protection/types';
 import {
   writeDone,
@@ -52,6 +53,7 @@ import {
 } from './handlers';
 import { declaredClientToolNames, validateClientTools } from './clientTools';
 import { extractFileContent } from '~/protection/adapters/submissions';
+import { createMcpServerNameResolver } from '../mcpIdentity';
 import { aggregateCollectedUsage } from '../usage';
 
 interface ResponseUsageAccumulator {
@@ -787,13 +789,26 @@ function createToolCallChunkResolver(): ToolCallChunkResolver {
  * Create LibreChat event handlers that emit Open Responses events
  */
 export function createResponsesEventHandlers(config: StreamHandlerConfig): {
-  handlers: Record<string, { handle: (event: string, data: unknown) => void }>;
+  handlers: Record<string, { handle: (event: string, data: unknown, metadata?: unknown) => void }>;
   state: StreamState;
   finalizeStream: (usage?: Usage, accounting?: ResponseAccounting, response?: Response) => void;
   prepareStreamResponse: (usage?: Usage, accounting?: ResponseAccounting) => Response;
   failStream: (failure: { message: string; code: string }) => void;
   emitClientToolDeferral: (callId: string, output: string) => void;
 } {
+  const resolveMcpServerName = config.agentToolContexts
+    ? createMcpServerNameResolver(config.agentToolContexts)
+    : null;
+  const resolveStepAgentId = (metadata: unknown): string | undefined => {
+    const meta = metadata as { agent_id?: unknown; agentId?: unknown } | null | undefined;
+    if (typeof meta?.agent_id === 'string') {
+      return meta.agent_id;
+    }
+    if (typeof meta?.agentId === 'string') {
+      return meta.agentId;
+    }
+    return config.defaultAgentId;
+  };
   const state: StreamState = {
     messageStarted: false,
     messageContentStarted: false,
@@ -1005,7 +1020,7 @@ export function createResponsesEventHandlers(config: StreamHandlerConfig): {
      * Handle run step (tool call initiation)
      */
     on_run_step: {
-      handle: (_event: string, data: unknown): void => {
+      handle: (_event: string, data: unknown, metadata?: unknown): void => {
         const stepData = data as {
           id?: string;
           stepDetails?: { type: string; tool_calls?: Array<{ id?: string; name?: string }> };
@@ -1016,6 +1031,7 @@ export function createResponsesEventHandlers(config: StreamHandlerConfig): {
           // Close any open message/reasoning before tool calls
           closeOpenStreams();
 
+          const agentId = resolveMcpServerName ? resolveStepAgentId(metadata) : undefined;
           const stepCallIds: string[] = [];
           for (const tc of stepDetails.tool_calls) {
             const callId = tc.id ?? '';
@@ -1025,13 +1041,21 @@ export function createResponsesEventHandlers(config: StreamHandlerConfig): {
               continue;
             }
 
+            const isClientTool = config.clientToolNames?.has(name) === true;
+            if (resolveMcpServerName && !isClientTool && name) {
+              const serverName = resolveMcpServerName(name, agentId);
+              if (serverName) {
+                config.tracker.mcpServerNames?.set(callId, serverName);
+              }
+            }
+
             stepCallIds.push(callId);
             if (!state.activeToolCalls.has(callId)) {
               state.activeToolCalls.add(callId);
               /* Recorded at announcement, while the name is in hand: the
                  terminating events are emitted much later, from finalization,
                  where only the call id is available. */
-              if (config.clientToolNames?.has(name) === true) {
+              if (isClientTool) {
                 state.clientToolCalls.add(callId);
               }
               emitFunctionCallItemAdded(config, callId, name);
@@ -1185,6 +1209,8 @@ export interface ResponseAggregator {
     }
   >;
   toolOutputs: Map<string, string>;
+  /** Server-resolved MCP server names by call_id for canonical persistence */
+  mcpServerNames: Map<string, string>;
   usage: {
     inputTokens: number;
     outputTokens: number;
@@ -1206,6 +1232,7 @@ export function createResponseAggregator(): ResponseAggregator {
     reasoningChunks: [],
     toolCalls: new Map(),
     toolOutputs: new Map(),
+    mcpServerNames: new Map(),
     usage: {
       inputTokens: 0,
       outputTokens: 0,
@@ -1352,17 +1379,39 @@ export function buildResponsesUsage(
   };
 }
 
+export interface AggregatorHandlerOptions {
+  agentToolContexts?: Map<string, McpServerNameResolveContext | undefined>;
+  defaultAgentId?: string;
+  clientToolNames?: ReadonlySet<string>;
+}
+
 /**
  * Create event handlers for non-streaming aggregation
  */
-export function createAggregatorEventHandlers(aggregator: ResponseAggregator): Record<
+export function createAggregatorEventHandlers(
+  aggregator: ResponseAggregator,
+  options?: AggregatorHandlerOptions,
+): Record<
   string,
   {
-    handle: (event: string, data: unknown) => void;
+    handle: (event: string, data: unknown, metadata?: unknown) => void;
   }
 > {
   const activeToolCalls = new Set<string>();
   const chunkResolver = createToolCallChunkResolver();
+  const resolveMcpServerName = options?.agentToolContexts
+    ? createMcpServerNameResolver(options.agentToolContexts)
+    : null;
+  const resolveStepAgentId = (metadata: unknown): string | undefined => {
+    const meta = metadata as { agent_id?: unknown; agentId?: unknown } | null | undefined;
+    if (typeof meta?.agent_id === 'string') {
+      return meta.agent_id;
+    }
+    if (typeof meta?.agentId === 'string') {
+      return meta.agentId;
+    }
+    return options?.defaultAgentId;
+  };
 
   return {
     on_message_delta: {
@@ -1399,7 +1448,7 @@ export function createAggregatorEventHandlers(aggregator: ResponseAggregator): R
     },
 
     on_run_step: {
-      handle: (_event: string, data: unknown): void => {
+      handle: (_event: string, data: unknown, metadata?: unknown): void => {
         const stepData = data as {
           id?: string;
           stepDetails?: {
@@ -1410,6 +1459,7 @@ export function createAggregatorEventHandlers(aggregator: ResponseAggregator): R
         const stepDetails = stepData?.stepDetails;
 
         if (stepDetails?.type === 'tool_calls' && stepDetails.tool_calls) {
+          const agentId = resolveMcpServerName ? resolveStepAgentId(metadata) : undefined;
           const stepCallIds: string[] = [];
           for (const tc of stepDetails.tool_calls) {
             const callId = tc.id ?? '';
@@ -1417,6 +1467,13 @@ export function createAggregatorEventHandlers(aggregator: ResponseAggregator): R
 
             if (!callId) {
               continue;
+            }
+
+            if (resolveMcpServerName && options?.clientToolNames?.has(name) !== true && name) {
+              const serverName = resolveMcpServerName(name, agentId);
+              if (serverName) {
+                aggregator.mcpServerNames?.set(callId, serverName);
+              }
             }
 
             stepCallIds.push(callId);

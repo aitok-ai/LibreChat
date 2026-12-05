@@ -1,7 +1,7 @@
 import express from 'express';
 import mongoose from 'mongoose';
 import request from 'supertest';
-import { Constants } from '@librechat/agents';
+import { Run, Constants } from '@librechat/agents';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import {
   Permissions,
@@ -33,6 +33,8 @@ import type { ExecutionContext, SavedRun } from '~/agents/authority/context';
 import type { SubscriptionHost, SubscriptionInput } from './subject';
 import type { MCPToolsSnapshot } from '~/mcp/connection';
 import type { AgentAccess } from '~/schedules/access';
+import type { EventProjectRequest } from './project';
+import type { ReplyResult } from './provider';
 import {
   restoreExecutionContext,
   createTriggerExecutionContext,
@@ -41,17 +43,21 @@ import {
 } from '~/agents/authority/context';
 import { createSubscriptionHost, subscriptionSubject, RunRefusal, runReason } from './subject';
 import { logGenerationResumeFailure, logGenerationStartFailure } from '~/stream/admission';
+import { getConversationWriteContext, saveTurnConversation } from '~/conversations/save';
 import { grantExecution, narrowGrantedTools } from '~/agents/authority/execution';
 import { createAgentTriggerIngressHandlers } from '~/agents/triggers/ingress';
+import { resolveConversationCodeEnvironmentDecision } from '~/code/decision';
 import { resolveRunPause, waitsUnattended } from '~/agents/authority/pause';
 import { scheduleSubject } from '~/schedules/authorization/subject';
 import { createResumeSettler } from '~/agents/authority/settle';
 import { RunGrantPolicyError } from '~/agents/authority/policy';
 import { createRunPolicy } from '~/agents/authority/run';
 import { getMCPRequestContext } from '~/mcp/request';
+import { canPersistEventFireError } from './project';
 import { placeRun } from '~/agents/authority/host';
 import { keySubject } from '~/apiKeys/grants';
 import { createSafeUser } from '~/utils/env';
+import { createRun } from '~/agents/run';
 
 const DB_SETUP_TIMEOUT_MS = 60_000;
 const NOW = 1_800_000_000_000;
@@ -171,7 +177,10 @@ const draft = {
   enabled: true,
 };
 
-const made = (owner = OWNER, overrides: Partial<typeof draft> = {}): Promise<Subscription> =>
+const made = (
+  owner = OWNER,
+  overrides: Partial<typeof draft> & Pick<Subscription, 'chatProjectId'> = {},
+): Promise<Subscription> =>
   subscriptions.create(owner, { ...draft, connection: connectionId, ...overrides });
 
 const identityOf = (subscription: Subscription): SubscriptionIdentity => ({
@@ -269,6 +278,134 @@ beforeEach(async () => {
     options?.baseOnly ? ({} as AppConfig) : unused(),
   );
   host = build();
+});
+
+describe('project admission for event chats', () => {
+  type Fire = TriggerRequest & EventProjectRequest;
+  const versioned = (subscription: Subscription, revision?: number): Fire => {
+    const req = delivery(subscription.id);
+    if (revision !== undefined)
+      Object.assign(req.body?.agentTrigger as object, { metadata: { revision } });
+    return req;
+  };
+  const methods = () => createMethods(mongoose);
+  const setup = async () => {
+    const deps = methods();
+    const project = await mongoose.models.ChatProject.create({
+      user: OWNER,
+      name: 'Event project',
+    });
+    host = build({ projects: deps });
+    const subscription = await made(OWNER, { chatProjectId: project._id.toString() });
+    return { subscription, project, deps };
+  };
+
+  const write = (req: Fire, deps: ReturnType<typeof methods>) =>
+    saveTurnConversation(deps, {
+      req,
+      ctx: getConversationWriteContext(req),
+      conversationId: req.body?.conversationId as string,
+      endpoint: 'agents',
+      // A fallback without parsed endpoint options must also preserve membership.
+      context: 'event project regression',
+    });
+
+  it('files the first real conversation at the admitted project and rechecks deletion at insert', async () => {
+    const { subscription, project, deps } = await setup();
+    const first = versioned(subscription, subscription.revision);
+    const second = versioned(subscription, subscription.revision);
+    await place(inputFor(first));
+    await place(inputFor(second));
+    expect((await write(first, deps)).conversation).toMatchObject({
+      chatProjectId: project._id.toString(),
+    });
+    await deps.deleteChatProject(OWNER, project._id.toString());
+    await expect(write(second, deps)).rejects.toThrow('Project context unavailable');
+    expect(await deps.getConvo(OWNER, second.body?.conversationId as string)).toBeNull();
+  });
+
+  it('does not persist a new chat if the automation is edited after admission', async () => {
+    const { subscription, deps } = await setup();
+    const req = versioned(subscription, subscription.revision);
+    await place(inputFor(req));
+    expect((await subscriptions.update(subscription.id, OWNER, { chatProjectId: null })).ok).toBe(
+      true,
+    );
+    await expect(write(req, deps)).rejects.toThrow('Project context unavailable');
+    expect(await deps.getConvo(OWNER, req.body?.conversationId as string)).toBeNull();
+  });
+
+  it('does not file an unscoped fire if a project is selected after admission', async () => {
+    const { project, deps } = await setup();
+    const subscription = await made();
+    const req = versioned(subscription, subscription.revision);
+    await place(inputFor(req));
+    expect(
+      (
+        await subscriptions.update(subscription.id, OWNER, {
+          chatProjectId: project._id.toString(),
+        })
+      ).ok,
+    ).toBe(true);
+    await expect(write(req, deps)).rejects.toThrow('Event automation changed');
+    expect(await deps.getConvo(OWNER, req.body?.conversationId as string)).toBeNull();
+  });
+
+  it('does not persist a new chat if its owner changes tenant after admission', async () => {
+    const { subscription, deps } = await setup();
+    const req = versioned(subscription, subscription.revision);
+    await place(inputFor(req));
+    findUser.mockResolvedValueOnce({ id: OWNER, role: 'USER', tenantId: 'other' } as IUser);
+    await expect(write(req, deps)).rejects.toThrow('Project context unavailable');
+    expect(await deps.getConvo(OWNER, req.body?.conversationId as string)).toBeNull();
+  });
+
+  it('refuses a deleted project before the turn runs', async () => {
+    const { subscription, project, deps } = await setup();
+    await deps.deleteChatProject(OWNER, project._id.toString());
+    const req = versioned(subscription, subscription.revision);
+    await expect(place(inputFor(req))).rejects.toMatchObject({ refusal: 'project_unavailable' });
+    expect(req).not.toHaveProperty('_eventChatProject');
+    expect(canPersistEventFireError(req)).toBe(false);
+    expect(canPersistEventFireError({ ...req, _isAgentTrigger: false })).toBe(true);
+  });
+
+  it('refuses a stale fire after clearing the project and preserves legacy unscoped fires', async () => {
+    const { subscription } = await setup();
+    await expect(place(inputFor(versioned(subscription)))).rejects.toMatchObject({
+      refusal: 'binding_mismatch',
+    });
+    const cleared = await subscriptions.update(subscription.id, OWNER, { chatProjectId: null });
+    expect(cleared.ok).toBe(true);
+    await expect(
+      place(inputFor(versioned(subscription, subscription.revision))),
+    ).rejects.toMatchObject({ refusal: 'binding_mismatch' });
+    const legacy = versioned(subscription);
+    await expect(place(inputFor(legacy))).resolves.toBeUndefined();
+    expect(legacy._eventChatProject?.id).toBeNull();
+  });
+
+  it('does not redirect an existing group chat or a followed conversation', async () => {
+    const { subscription, project, deps } = await setup();
+    const req = versioned(subscription, subscription.revision - 1);
+    await deps.saveConvo(
+      { userId: OWNER },
+      {
+        conversationId: req.body?.conversationId as string,
+        codeEnvironmentMode: 'without_attached',
+      },
+    );
+    await deps.deleteChatProject(OWNER, project._id.toString());
+    await expect(place(inputFor(req))).resolves.toBeUndefined();
+    expect(req.resolvedConversation).toMatchObject({ codeEnvironmentMode: 'without_attached' });
+    expect(req.chatProjectContext).toBeNull();
+    expect(req).not.toHaveProperty('_eventChatProject');
+    const follow = versioned(subscription);
+    const trigger = follow.body?.agentTrigger as { event: object };
+    Object.assign(follow.body ?? {}, { agentEvent: { ...trigger.event }, agentTrigger: undefined });
+    await expect(place(inputFor(follow))).resolves.toBeUndefined();
+    expect(follow).not.toHaveProperty('_eventChatProject');
+  });
 });
 
 describe('the context of a delivery a subscription matched', () => {
@@ -633,6 +770,60 @@ describe('a subscription with no grant', () => {
 });
 
 describe('a subscription with a grant', () => {
+  it('attaches the saved workspaces only after the owner grants code execution', async () => {
+    const codeWorkspaces = [
+      { environmentId: 'byom', workspaceId: 'librechat', additionalWorkspaceIds: ['agents'] },
+    ];
+    const subscription = await subscriptions.create(OWNER, {
+      ...draft,
+      connection: connectionId,
+      codeWorkspaces,
+    });
+    const admit = async () => {
+      const input = inputFor(delivery(subscription.id));
+      await place(input);
+      return resolveConversationCodeEnvironmentDecision({
+        conversationId: String(input.req.body?.conversationId),
+        defaultSelections: grantExecution(input.context)?.codeWorkspaces,
+      });
+    };
+    expect(await admit()).toEqual({ mode: 'without_attached' });
+    await grant(subscription, { tools: [{ agentId: AGENT, tools: ['web_search'] }] });
+    expect(await admit()).toEqual({ mode: 'without_attached' });
+    const coding = await subscriptions.create(OWNER, {
+      ...draft,
+      connection: connectionId,
+      codeWorkspaces,
+    });
+    await grant(coding, { tools: [{ agentId: AGENT, tools: ['execute_code'] }] });
+    const input = inputFor(delivery(coding.id));
+    await place(input);
+    expect(
+      resolveConversationCodeEnvironmentDecision({
+        conversationId: String(input.req.body?.conversationId),
+        defaultSelections: grantExecution(input.context)?.codeWorkspaces,
+      }),
+    ).toEqual({ mode: 'attached', codeWorkspaces });
+  });
+
+  it('refuses a stale workspace choice when the grant belongs to a newer subscription revision', async () => {
+    const stale = await subscriptions.create(OWNER, {
+      ...draft,
+      connection: connectionId,
+      codeWorkspaces: [{ environmentId: 'byom', workspaceId: 'old' }],
+    });
+    const updated = await subscriptions.update(stale.id, OWNER, {
+      codeWorkspaces: [{ environmentId: 'byom', workspaceId: 'new' }],
+    });
+    if (!updated.ok) throw new Error('Expected the workspace edit to succeed');
+    await grant(updated.value, { everything: true });
+    host = build({ getSubscription: async () => stale });
+
+    const input = inputFor(delivery(stale.id));
+    expect(await outcome(input)).toBe('binding_mismatch');
+    expect(grantExecution(input.context)).toBeUndefined();
+  });
+
   it('loads everything under a grant of the whole agent', async () => {
     const subscription = await made();
     await grant(subscription, { everything: true });
@@ -1309,6 +1500,425 @@ describe("a subscription's runs on record", () => {
     } finally {
       await legacy(false);
     }
+  });
+
+  describe("posting a run's answer back", () => {
+    const TARGET = { item: 'github:pr:7001#42', thread: '3200' };
+
+    /** The host with a source that records each post, and the answer a run leaves. */
+    function replying(
+      post: jest.Mock<Promise<ReplyResult>, unknown[]> = jest.fn(
+        async (): Promise<ReplyResult> => ({ ok: true }),
+      ),
+      awaits = false,
+    ) {
+      let done!: () => void;
+      const sent = new Promise<void>((resolve) => (done = resolve));
+      const answer = jest.fn(async () => 'The checks are green.');
+      host = build({
+        reply: {
+          answer,
+          source: async () =>
+            ({
+              admit: () => null,
+              reply: {
+                awaits: () => awaits,
+                post: async (...args: unknown[]) => {
+                  const result = await post(...args);
+                  done();
+                  return result;
+                },
+              },
+            }) as never,
+        },
+      });
+      return { post, answer, sent };
+    }
+
+    /** A delivery about a pull request's review comment, started and on record. */
+    async function delivered(
+      subscription: Subscription,
+      target: { item: string; thread?: string } = TARGET,
+      groupWindow = false,
+    ) {
+      const req = delivery(subscription.id);
+      Object.assign(req.body?.agentTrigger as object, {
+        detail: {
+          item: { key: target.item },
+          thread: target.thread,
+          title: 'Untrusted title',
+          ...(groupWindow && { groupWindow: true }),
+        },
+      });
+      jobStore.set(String(req.body?.conversationId), { status: 'running', createdAt: Date.now() });
+      const input = inputFor(req);
+      await place(input);
+      return { req, input };
+    }
+
+    const reply = (subscription: Subscription, req: TriggerRequest) =>
+      mongoose.models.ScheduleRun.findOne({
+        subject: subscription.id,
+        deliveryKey: String(req.body?.clientRequestId),
+      }).lean<{ reply?: Record<string, unknown> }>();
+
+    const settled = (input: SubscriptionInput, status: 'success' | 'error' = 'success') =>
+      host.settle({
+        request: input.req,
+        executionContext: input.executionContext,
+        jobCreatedAt: createdAt(input.req),
+        conversationId: String(input.req.body?.conversationId),
+        status,
+      });
+
+    it("keeps where the answer goes on the run's row, and posts it once when the run ends", async () => {
+      const { post, answer, sent } = replying();
+      const subscription = await subscriptions.create(OWNER, {
+        ...draft,
+        connection: connectionId,
+        after: [{ kind: 'reply' }],
+      });
+      const { req, input } = await delivered(subscription);
+      expect((await reply(subscription, req))?.reply).toEqual(TARGET);
+      const grant = grantExecution(input.context);
+      expect(grant?.instructions).toContain('a reply in the GitHub pull request review thread');
+      expect(grant?.instructions).not.toContain('Untrusted title');
+
+      const create = jest.spyOn(Run, 'create');
+      jest.replaceProperty(process, 'env', { ...process.env, OPENAI_API_KEY: 'fixture-key' });
+      await createRun({
+        signal: new AbortController().signal,
+        grantExecution: grant,
+        agents: [
+          {
+            id: AGENT,
+            name: 'Triage',
+            description: null,
+            created_at: 0,
+            avatar: null,
+            provider: 'openAI',
+            model: 'gpt-4o',
+            model_parameters: {
+              model: 'gpt-4o',
+              temperature: null,
+              maxContextTokens: null,
+              max_context_tokens: null,
+              max_output_tokens: null,
+              top_p: null,
+              frequency_penalty: null,
+              presence_penalty: null,
+            },
+            instructions: 'Keep the answer concise.',
+          },
+        ],
+      });
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          graphConfig: expect.objectContaining({
+            agents: [
+              expect.objectContaining({
+                instructions: expect.stringContaining(
+                  'Keep the answer concise.\nLibreChat will post your final answer as a reply in the GitHub',
+                ),
+              }),
+            ],
+          }),
+        }),
+      );
+      await settled(input);
+      await sent;
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(post).toHaveBeenCalledWith(
+        '4242',
+        TARGET,
+        'The checks are green.',
+        String(req.body?.clientRequestId),
+        'answer',
+      );
+      expect(answer).toHaveBeenCalledWith(
+        String(req.body?.conversationId),
+        OWNER,
+        expect.objectContaining({ from: expect.any(Date), to: expect.any(Date) }),
+      );
+      // A replayed settle posts nothing more.
+      await settled(input);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(post).toHaveBeenCalledTimes(1);
+      expect((await reply(subscription, req))?.reply).toMatchObject({ state: 'sent' });
+    });
+
+    it('keeps nothing and posts nothing for a subscription that does not reply', async () => {
+      const { post } = replying();
+      const subscription = await made();
+      const { req, input } = await delivered(subscription);
+      expect((await reply(subscription, req))?.reply).toBeUndefined();
+      expect(grantExecution(input.context)?.instructions).toBeUndefined();
+      await settled(input);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(post).not.toHaveBeenCalled();
+    });
+
+    it('does not give a queued group-window delivery a reply target after replies are enabled', async () => {
+      replying();
+      const subscription = await subscriptions.create(OWNER, {
+        ...draft,
+        connection: connectionId,
+        group: { by: 'single' },
+        window: { ms: 5000, scope: 'group' },
+      });
+      const edit = await subscriptions.update(subscription.id, OWNER, {
+        window: null,
+        after: [{ kind: 'reply' }],
+      });
+      expect(edit.ok).toBe(true);
+
+      const { req, input } = await delivered(subscription, TARGET, true);
+      const row = await reply(subscription, req);
+      expect(row).not.toBeNull();
+      expect(row?.reply).toBeUndefined();
+      expect(grantExecution(input.context)?.instructions).toBeUndefined();
+    });
+
+    it.each([
+      ['github', 'github:pr:7001#42', true, 'a comment on the GitHub pull request'],
+      ['github', 'github:issue:7001#57', true, 'a comment on the GitHub issue'],
+      [
+        'linear',
+        'linear:issue:00000000-0000-4000-8000-000000000001',
+        true,
+        'a comment on the Linear issue',
+      ],
+      [
+        'linear',
+        'linear:session:00000000-0000-4000-8000-000000000001',
+        false,
+        'a response in the Linear agent session',
+      ],
+    ] as const)(
+      'describes the destination saved for %s %s',
+      async (provider, item, explicit, destination) => {
+        replying(undefined, !explicit);
+        let connection = connectionId;
+        if (provider === 'linear') {
+          const bound = await connections.bind({
+            provider,
+            installation: '00000000-0000-4000-8000-000000000002',
+            account: { id: 'example-workspace', name: 'Example' },
+            createdBy: OWNER,
+          });
+          if (!bound.ok) throw new Error('Linear connection was not bound');
+          connection = bound.value.id;
+        }
+        const subscription = await subscriptions.create(OWNER, {
+          ...draft,
+          connection,
+          events:
+            provider === 'github'
+              ? draft.events
+              : ['linear.agent_session.created', 'linear.issue.create'],
+          ...(explicit && { after: [{ kind: 'reply' }] }),
+        });
+        const { input } = await delivered(subscription, { item });
+        expect(grantExecution(input.context)?.instructions).toContain(destination);
+      },
+    );
+
+    it('uses the original reply destination when resuming without the original request payload', async () => {
+      replying();
+      const subscription = await subscriptions.create(OWNER, {
+        ...draft,
+        connection: connectionId,
+        after: [{ kind: 'reply' }],
+      });
+      const { req, input } = await delivered(subscription);
+      const conversationId = String(req.body?.conversationId);
+      await host.settle({
+        executionContext: input.executionContext,
+        jobCreatedAt: createdAt(req),
+        status: 'requires_action',
+      });
+      await subscriptions.update(subscription.id, OWNER, { after: [] });
+      const resumed = { user: { id: OWNER }, body: { agent_id: AGENT, conversationId } };
+      const next = inputFor(
+        resumed,
+        restoreExecutionContext(resumed, {
+          userId: OWNER,
+          agent_id: AGENT,
+          trigger: input.executionContext!.source as SavedRun['trigger'],
+        }),
+      );
+      await place(next);
+      expect(grantExecution(next.context)?.instructions).toBe(
+        grantExecution(input.context)?.instructions,
+      );
+      expect(grantExecution(next.context)?.instructions).toContain(
+        'a reply in the GitHub pull request review thread',
+      );
+    });
+
+    it('tells an item that waits on an answer that a delivery over the cap will not run', async () => {
+      const { post, sent } = replying(undefined, true);
+      const subscription = await subscriptions.create(OWNER, {
+        ...draft,
+        connection: connectionId,
+        cap: { perHour: 1 },
+      });
+      await delivered(subscription);
+      const req = delivery(subscription.id);
+      Object.assign(req.body?.agentTrigger as object, { detail: { item: { key: TARGET.item } } });
+      await expect(place(inputFor(req))).rejects.toThrow();
+      await sent;
+      expect(post).toHaveBeenCalledWith(
+        '4242',
+        { item: TARGET.item },
+        expect.any(String),
+        String(req.body?.clientRequestId),
+        'error',
+      );
+    });
+
+    it('tells an item that waits on an answer that its first turn was refused, and nothing else', async () => {
+      const { post, sent } = replying(undefined, true);
+      const subscription = await made();
+      await subscriptions.update(subscription.id, OWNER, { enabled: false });
+      const req = delivery(subscription.id);
+      Object.assign(req.body?.agentTrigger as object, { detail: { item: { key: TARGET.item } } });
+      await expect(place(inputFor(req))).rejects.toThrow();
+      await sent;
+      expect(post).toHaveBeenCalledWith(
+        '4242',
+        { item: TARGET.item },
+        expect.any(String),
+        String(req.body?.clientRequestId),
+        'error',
+      );
+      // An item that waits on no answer keeps nothing on a refused row and is posted nothing.
+      const plain = replying(undefined, false);
+      const other = delivery(subscription.id);
+      Object.assign(other.body?.agentTrigger as object, { detail: { item: { key: TARGET.item } } });
+      await expect(place(inputFor(other))).rejects.toThrow();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(plain.post).not.toHaveBeenCalled();
+      expect((await reply(subscription, other))?.reply).toBeUndefined();
+    });
+
+    describe('a person asking the item to stop', () => {
+      const stopped = () => createTriggerRuns(mongoose).requestStop(TARGET.item);
+
+      it('tells the item it stopped, once, when the stopped run ends', async () => {
+        const { post, sent } = replying(undefined, true);
+        const subscription = await made();
+        const { input } = await delivered(subscription);
+        await expect(stopped()).resolves.toMatchObject({ running: [expect.anything()] });
+        // What stopGeneration leaves: the run ends interrupted, with its partial answer saved.
+        await settled(input, 'error');
+        await sent;
+        await settled(input, 'error');
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(post).toHaveBeenCalledTimes(1);
+        expect(post).toHaveBeenCalledWith('4242', TARGET, 'Stopped.', expect.any(String), 'answer');
+      });
+
+      it('still tells it so when the stop could not end the run, and the run finished', async () => {
+        const { post, sent } = replying(undefined, true);
+        const subscription = await made();
+        const { input } = await delivered(subscription);
+        await stopped();
+        await settled(input, 'success');
+        await sent;
+        expect(post).toHaveBeenCalledWith('4242', TARGET, 'Stopped.', expect.any(String), 'answer');
+      });
+
+      it("tells it so through the sweep when the process died before the run's end", async () => {
+        const { post, sent } = replying(undefined, true);
+        const subscription = await made();
+        const { req } = await delivered(subscription);
+        await stopped();
+        await mongoose.models.ScheduleRun.updateOne(
+          {
+            kind: 'subscription',
+            subject: subscription.id,
+            deliveryKey: req.body?.clientRequestId,
+          },
+          { $set: { firedAt: new Date(Date.now() - 3 * 3_600_000) } },
+        );
+        jobStore.delete(String(req.body?.conversationId));
+        await expect(host.reconcile()).resolves.toBe(1);
+        await sent;
+        expect(post).toHaveBeenCalledTimes(1);
+        expect(post).toHaveBeenCalledWith('4242', TARGET, 'Stopped.', expect.any(String), 'answer');
+      });
+    });
+
+    it('tells an item that waits on an answer that its paused run was halted', async () => {
+      const { post, sent } = replying(undefined, true);
+      const subscription = await made();
+      const { req, input } = await delivered(subscription);
+      await host.settle({
+        executionContext: input.executionContext,
+        jobCreatedAt: createdAt(req),
+        status: 'requires_action',
+      });
+      await subscriptions.update(subscription.id, OWNER, { enabled: false });
+      const conversationId = String(req.body?.conversationId);
+      const resume = { user: { id: OWNER }, body: { agent_id: AGENT, conversationId } };
+      const resumed = inputFor(
+        resume,
+        restoreExecutionContext(resume, {
+          userId: OWNER,
+          agent_id: AGENT,
+          trigger: input.executionContext!.source as SavedRun['trigger'],
+        }),
+      );
+      await expect(place(resumed)).rejects.toThrow();
+      await sent;
+      expect(post).toHaveBeenCalledWith(
+        '4242',
+        TARGET,
+        expect.any(String),
+        String(req.body?.clientRequestId),
+        'error',
+      );
+    });
+
+    it("reads the answer from the run's own generation, not a later turn's", async () => {
+      const { answer, sent } = replying();
+      const subscription = await subscriptions.create(OWNER, {
+        ...draft,
+        connection: connectionId,
+        after: [{ kind: 'reply' }],
+      });
+      const { input } = await delivered(subscription);
+      await settled(input);
+      await sent;
+      const [, , window] = answer.mock.calls[0] as unknown as [
+        string,
+        string,
+        { from?: Date; to?: Date },
+      ];
+      expect(window.from).toEqual(new Date(createdAt(input.req)!));
+      expect(window.to).toBeInstanceOf(Date);
+    });
+
+    it("records a provider's refusal on the run, and the run's own outcome stays", async () => {
+      const { sent } = replying(
+        jest.fn(async () => ({ ok: false as const, code: 'forbidden' as const })),
+      );
+      const subscription = await subscriptions.create(OWNER, {
+        ...draft,
+        connection: connectionId,
+        after: [{ kind: 'reply' }],
+      });
+      const { req, input } = await delivered(subscription);
+      await settled(input);
+      await sent;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(await row(subscription, req)).toMatchObject({ status: 'success' });
+      expect((await reply(subscription, req))?.reply).toMatchObject({
+        state: 'failed',
+        code: 'reply_forbidden',
+      });
+    });
   });
 
   it("does not count a run older than the owner's turning it back on", async () => {

@@ -15,10 +15,15 @@ describe('agent event types', () => {
       'github.issue_comment.created',
       'github.check_suite.completed',
       'github.pull_request.closed',
+      'github.issues.opened',
+      'github.issues.reopened',
+      'github.issues.commented',
       'webhook.received',
       'linear.issue.create',
       'linear.issue.update',
       'linear.comment.create',
+      'linear.agent_session.created',
+      'linear.agent_session.prompted',
     ]);
   });
 
@@ -28,9 +33,9 @@ describe('agent event types', () => {
     }
   });
 
-  it("does not offer Linear's agent session events, which nothing answers yet", () => {
-    expect(isAgentEventType('linear.agent_session.created')).toBe(false);
-    expect(isAgentEventType('linear.agent_session.prompted')).toBe(false);
+  it("offers Linear's agent session events, which a run answers in the session", () => {
+    expect(isAgentEventType('linear.agent_session.created')).toBe(true);
+    expect(isAgentEventType('linear.agent_session.prompted')).toBe(true);
   });
 
   it('recognises a stored id and nothing else', () => {

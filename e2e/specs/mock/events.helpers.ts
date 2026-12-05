@@ -25,7 +25,7 @@ const GIT_HOST = `localhost:${process.env.E2E_GIT_HOST_PORT || '8793'}`;
 
 export const SUBSCRIPTIONS = '/api/agents/events/subscriptions';
 const CONNECTIONS = '/api/admin/events/connections';
-const INGRESS = '/api/agents/events/in/github';
+export const INGRESS = '/api/agents/events/in/github';
 
 /** The model's reply to a turn whose instructions carry this marker (`fake-model.js`). */
 const EVENT_PROMPT = 'E2E_REPLY:event-turn Say what changed on this pull request.';
@@ -102,10 +102,12 @@ export async function setRuntimeEvents(
         agents: {
           ...(endpoints.agents as Json),
           events: {
+            ...extra,
             enabled: true,
             // The fake keeps no deliveries to ask for again.
             redeliver: { enabled: false },
             github: {
+              ...(extra.github as Json),
               appId: '${E2E_EVENTS_APP_ID}',
               privateKey: '${E2E_EVENTS_APP_KEY}',
               webhookSecret: '${E2E_EVENTS_WEBHOOK_SECRET}',
@@ -115,7 +117,6 @@ export async function setRuntimeEvents(
               // Who may start a run is asked of the fake on every delivery, never remembered.
               accessTtlSeconds: 0,
             },
-            ...extra,
           },
         },
       },
@@ -223,6 +224,10 @@ export async function subscribe(
     /** Conditions an event has to meet, as the subscription stores them. */
     when?: { match: 'all' | 'any'; rules: Record<string, unknown>[] };
     group?: { by: 'item' | 'event' | 'repository' | 'single'; only?: boolean };
+    /** What happens after a run, such as posting its answer back. */
+    after?: Array<{ kind: 'reply' }>;
+    /** Which repositories it hears; a token connection makes a webhook on each. */
+    filters?: { repositories?: string[] };
   },
 ): Promise<StoredSubscription> {
   const created = await json<StoredSubscription>(request, token, 'POST', SUBSCRIPTIONS, {
@@ -278,6 +283,20 @@ export async function removeSubscription(
   expect([200, 204, 404]).toContain(removed.status);
 }
 
+/** A comment the fake GitHub app was posted, as it keeps it. */
+export interface PostedComment {
+  repo: string;
+  number: number;
+  thread?: number;
+  body: string;
+}
+
+/** The comments posted back on the fake GitHub app, oldest first. */
+export async function postedComments(request: APIRequestContext): Promise<PostedComment[]> {
+  const res = await request.get(`https://${GIT_HOST}/__comments`, { ignoreHTTPSErrors: true });
+  return (await res.json()) as PostedComment[];
+}
+
 /** GitHub's own addresses in a payload, moved to the fake host the app is registered on. */
 function hosted(body: Payload): string {
   return JSON.stringify(body)
@@ -327,16 +346,18 @@ export interface Delivered {
 /**
  * Posts one webhook delivery to the ingress the way GitHub does: the raw body, its event name
  * and a signature made with `secret`, the app's own webhook secret unless a scenario forges one.
+ * `address` is the app's ingress unless the delivery is a token connection's own webhook.
  */
 export async function deliver(
   request: APIRequestContext,
   event: 'pull_request_review' | 'pull_request_review_comment' | 'check_suite',
   payload: Payload,
   secret = process.env.E2E_EVENTS_WEBHOOK_SECRET ?? '',
+  address = INGRESS,
 ): Promise<Delivered> {
   expect(secret, 'the lane sets the app webhook secret').not.toBe('');
   const raw = hosted(payload);
-  const response = await request.post(INGRESS, {
+  const response = await request.post(address, {
     headers: {
       'content-type': 'application/json',
       'x-github-event': event,
@@ -405,6 +426,8 @@ export function thread(conversationId: string): Promise<{ count: number; settled
 export interface RunLine {
   status: string;
   reason?: string;
+  /** How posting its answer back went, for a run whose subscription replies. */
+  reply?: { status: string; code?: string };
 }
 
 /** The subscription's latest runs, newest first: what its card's last-run line reads. */
@@ -504,13 +527,13 @@ export async function stage(
   return { userId, agent, connection, cleanup };
 }
 
-/** Opens the agent builder on the agent and returns its Events section. */
+/** Opens the agent builder on the agent and returns its Automations section. */
 export async function openEvents(page: Page, agentName: string): Promise<Locator> {
   const form = await openAgentBuilder(page);
   await form.getByRole('combobox', { name: 'Agent', exact: true }).click();
   await page.getByRole('option', { name: agentName }).click();
   await expect(form.getByLabel('Agent name')).toHaveValue(agentName);
-  const region = page.getByRole('region', { name: 'Events' });
+  const region = page.getByRole('region', { name: 'Automations', exact: true });
   await region.scrollIntoViewIfNeeded();
   return region;
 }

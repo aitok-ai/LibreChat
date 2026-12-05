@@ -286,6 +286,12 @@ describe('indexes', () => {
         unique: false,
         partialFilterExpression: { 'credentials.lostAt': { $exists: true } },
       },
+      // Token connections by when their webhooks were last reconciled.
+      {
+        key: { kind: 1, hooksAt: 1 },
+        unique: false,
+        partialFilterExpression: { kind: 'github_token' },
+      },
     ]);
   });
 });
@@ -446,6 +452,47 @@ describe('record', () => {
     expect(await record(held.id, 'active', T2)).toEqual({ ok: true });
     expect(await statusOf(held.id)).toBe('active');
     expect((await stored())[0].stateAt).toEqual(T2);
+  });
+
+  it('keeps an operator hold across a provider activation and a rebind', async () => {
+    const held = await bound(TENANT_A);
+    await as(TENANT_A, async () => connections.mark(held.id, 'suspended'));
+    expect(await record(held.id, 'active', T2)).toEqual({ ok: true });
+    expect((await connections.resolve({ id: held.id }))?.status).toBe('suspended');
+    await as(TENANT_A, async () =>
+      connections.bind({
+        provider: 'github',
+        installation: held.installation,
+        account: held.account,
+        createdBy: held.createdBy,
+        providerState: { status: 'active', at: T3 },
+      }),
+    );
+    expect(await statusOf(held.id)).toBe('suspended');
+  });
+
+  it('keeps a provider pause when the operator clears their hold', async () => {
+    const held = await bound(TENANT_A);
+    await as(TENANT_A, async () => connections.mark(held.id, 'suspended'));
+    expect(await record(held.id, 'suspended', T2)).toEqual({ ok: true });
+    await as(TENANT_A, async () => connections.mark(held.id, 'active'));
+    expect(await statusOf(held.id)).toBe('suspended');
+    expect(await record(held.id, 'active', T3)).toEqual({ ok: true });
+    expect(await statusOf(held.id)).toBe('active');
+  });
+
+  it('preserves an ambiguous legacy suspension until an operator resumes it', async () => {
+    const held = await bound(TENANT_A);
+    await as(TENANT_A, async () =>
+      mongoose.models.AgentEventConnection.updateOne(
+        { id: held.id },
+        { $set: { status: 'suspended' } },
+      ),
+    );
+    expect(await record(held.id, 'active', T2)).toEqual({ ok: true });
+    expect(await statusOf(held.id)).toBe('suspended');
+    await as(TENANT_A, async () => connections.mark(held.id, 'active'));
+    expect(await statusOf(held.id)).toBe('active');
   });
 
   it('refuses an older answer and says what is recorded', async () => {
@@ -615,7 +662,7 @@ describe('record', () => {
 
     expect(await as(TENANT_A, async () => connections.get(held.id))).not.toHaveProperty('stateAt');
     expect(await as(TENANT_A, async () => connections.list())).toEqual([
-      { ...held, status: 'suspended' },
+      { ...held, status: 'suspended', operatorSuspended: false },
     ]);
   });
 });

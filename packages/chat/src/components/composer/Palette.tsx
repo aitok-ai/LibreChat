@@ -9,6 +9,7 @@ import React, {
 } from 'react';
 import { useSetAtom } from 'jotai';
 import * as Ariakit from '@ariakit/react';
+import { isSvgMimeType } from 'librechat-data-provider';
 import { X, Pin, Star, Plus, Search, ChevronDown } from 'lucide-react';
 import {
   Button,
@@ -46,6 +47,7 @@ const HEADER_ACTION_HEIGHT = 32;
 const SECTION_LIMIT = 5;
 const ROW_HEIGHT = 34;
 const ROW_HEIGHT_DESC = 46;
+const ROW_HEIGHT_DESC_MOBILE = 62;
 /* Kept short enough that the popup clears the space below the composer, so it
    opens downward instead of Ariakit flipping it up over the thread. */
 const LIST_MAX_HEIGHT = 300;
@@ -155,12 +157,20 @@ function formatFileDate(file: TFile): string {
   });
 }
 
-function rowHeight(row: PaletteRow): number {
+function isTextTruncated(element: HTMLElement): boolean {
+  return element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight;
+}
+
+function rowHeight(row: PaletteRow, wrapDescription = false): number {
   if (row.type === 'header') {
     return row.showAll != null || row.pin != null ? HEADER_ACTION_HEIGHT : HEADER_HEIGHT;
   }
-  if (row.type === 'entry' && row.entry.description != null && row.entry.description !== '') {
-    return ROW_HEIGHT_DESC;
+  if (
+    row.type === 'entry' &&
+    row.entry.description != null &&
+    row.entry.description.trim() !== ''
+  ) {
+    return wrapDescription ? ROW_HEIGHT_DESC_MOBILE : ROW_HEIGHT_DESC;
   }
   if (row.type === 'file') {
     return ROW_HEIGHT_DESC;
@@ -651,10 +661,10 @@ function Palette({
     let height = 0;
     for (const row of rows) {
       tops.set(row.key, height);
-      height += rowHeight(row);
+      height += rowHeight(row, mobile);
     }
     return { tops, height };
-  }, [rows]);
+  }, [rows, mobile]);
 
   /** The row set itself, ignoring anything that changes inside a row. */
   const signature = useMemo(() => rows.map((row) => row.key).join(KEY_SEP), [rows]);
@@ -717,12 +727,13 @@ function Palette({
      the same entry animated. Playing the move after the re-insertion, rather
      than asking the browser to notice it, is what makes the two symmetric. */
   const previousTops = useRef(layout.tops);
-  const measuredSignature = useRef(signature);
+  const layoutSignature = `${mobile ? 'm' : 'd'}:${signature}`;
+  const measuredSignature = useRef(layoutSignature);
   useLayoutEffect(() => {
     /* Dropping the cache re-walks every offset from the top of the list, so it
-       is worth doing only when the rows themselves changed. */
-    if (measuredSignature.current !== signature) {
-      measuredSignature.current = signature;
+       is worth doing only when the rows or their mobile wrapping height changed. */
+    if (measuredSignature.current !== layoutSignature) {
+      measuredSignature.current = layoutSignature;
       listRef.current?.recomputeRowHeights(0);
     }
     const before = previousTops.current;
@@ -745,7 +756,7 @@ function Palette({
         easing: ROW_SHIFT_EASING,
       });
     }
-  }, [layout, signature, instant, reducedMotion]);
+  }, [layout, layoutSignature, instant, reducedMotion]);
 
   /** Second beat of the close: the faded rows give up their space. */
   useEffect(() => {
@@ -781,8 +792,8 @@ function Palette({
   /* Stable across renders: the list compares this by identity and throws away
      its whole style cache whenever it changes. */
   const measureRow = useCallback(
-    ({ index: row }: { index: number }) => rowHeight(rows[row]),
-    [rows],
+    ({ index: row }: { index: number }) => rowHeight(rows[row], mobile),
+    [rows, mobile],
   );
 
   /* Cleared on unmount rather than on close: the popup stays up through its
@@ -1104,7 +1115,7 @@ function Palette({
                     hides on error so an unreachable thumbnail (remote storage,
                     expired links) degrades to an empty tile instead of a broken
                     glyph. */}
-                {file.type?.startsWith('image') === true ? (
+                {file.type?.startsWith('image') === true && !isSvgMimeType(file.type) ? (
                   <span
                     aria-hidden="true"
                     className="bg-surface-tertiary size-7 shrink-0 overflow-hidden rounded-md"
@@ -1147,7 +1158,7 @@ function Palette({
          that has already happened. */
       const departing = row.type === 'attach' && row.entry.primary !== true && collapsing;
       const { label, icon } = row.entry;
-      const description = isEntry ? row.entry.description : undefined;
+      const description = isEntry ? row.entry.description?.trim() : undefined;
       const status = isEntry ? row.entry.status : undefined;
       const checked = isEntry ? row.entry.active : false;
       const favorited = isEntry && row.isFavorite;
@@ -1219,7 +1230,23 @@ function Palette({
                 {/* Announce the status when a label is available. */}
                 {status?.label && <span className="sr-only">{status.label}</span>}
                 {description != null && description !== '' && (
-                  <span className="text-text-secondary truncate text-xs">{description}</span>
+                  <TooltipAnchor
+                    description={description}
+                    side="bottom"
+                    focusable={false}
+                    showOnHover={(event) => isTextTruncated(event.currentTarget)}
+                    className="cursor-pointer"
+                    render={
+                      <span
+                        className={cn(
+                          'text-text-secondary text-xs',
+                          mobile ? 'line-clamp-2 whitespace-normal' : 'truncate',
+                        )}
+                      >
+                        {description}
+                      </span>
+                    }
+                  />
                 )}
               </span>
             </Button>
@@ -1312,6 +1339,7 @@ function Palette({
     },
     [
       rows,
+      mobile,
       activeIndex,
       handleRowClick,
       favoritesEnabled,
@@ -1360,11 +1388,8 @@ function Palette({
                  form. */
               disabled={disabled}
               aria-label={disclosureLabel}
-              /* Kept as the disclosure while dictating rather than swapped for a
-                 plain cancel button: a swap would mount a fresh element already
-                 at its final angle, and the turn is the whole point. Ariakit
-                 honours `defaultPrevented`, so claiming the click here stops the
-                 popover from opening. */
+              /* Ariakit honours `defaultPrevented`, so cancelling dictation
+                 through the disclosure does not also open the popover. */
               onPointerDown={recordPointer}
               onKeyDown={recordKeyboard}
               onClick={(event) => {
@@ -1396,7 +1421,7 @@ function Palette({
                   than two icons swapping. */}
               <Plus
                 className={cn(
-                  'animate-composer-icon size-5',
+                  'size-5',
                   open || dictating
                     ? 'text-text-primary rotate-45'
                     : 'text-text-secondary group-hover:text-text-primary',
@@ -1409,6 +1434,7 @@ function Palette({
               Floating UI treats that boundary as a containing block and subtracts
               its offset even in browsers where fixed elements use the viewport. */}
           <Ariakit.Popover
+            data-icon-motion="off"
             portal
             data-chat-pane-portal={index}
             preserveTabOrder
@@ -1606,7 +1632,11 @@ function Palette({
                   >
                     <div role="rowgroup">
                       {rows.map((row, index) =>
-                        rowRenderer({ index, key: row.key, style: { height: rowHeight(row) } }),
+                        rowRenderer({
+                          index,
+                          key: row.key,
+                          style: { height: rowHeight(row, mobile) },
+                        }),
                       )}
                     </div>
                   </div>

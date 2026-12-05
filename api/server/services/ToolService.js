@@ -21,11 +21,14 @@ const {
   resolveActionDomains,
   buildWebSearchContext,
   buildImageToolContext,
+  hasOpenAIImageEditTool,
+  hasImageEditResourceTool,
   buildToolClassification,
   supportsProgrammaticCodeExecution,
   getCodeFileLocation,
   getMissingCustomUserVars,
   buildWebSearchDynamicContext,
+  getPromptTime,
   getCodeApiAuthHeaders,
   getReplayablePendingMCPOAuthStart,
   getReplayablePendingMCPOAuthStarts,
@@ -165,10 +168,7 @@ const getActiveToolResources = (toolResources, tools) => {
   if (tools.includes(Tools.file_search) && toolResources[EToolResources.file_search] != null) {
     activeResources[EToolResources.file_search] = toolResources[EToolResources.file_search];
   }
-  if (
-    (tools.includes('image_gen_oai') || tools.includes('gemini_image_gen')) &&
-    toolResources[EToolResources.image_edit] != null
-  ) {
+  if (hasImageEditResourceTool(tools) && toolResources[EToolResources.image_edit] != null) {
     activeResources[EToolResources.image_edit] = toolResources[EToolResources.image_edit];
   }
 
@@ -702,7 +702,6 @@ async function processRequiredActions(client, requiredActions) {
       const { action, requestBuilder, encrypted } = entry;
 
       // We've already decrypted the metadata, so we can pass it directly
-      const _allowedDomains = appConfig?.actions?.allowedDomains;
       const _allowedAddresses = appConfig?.actions?.allowedAddresses;
       tool = await createActionTool({
         userId: client.req.user.id,
@@ -711,8 +710,9 @@ async function processRequiredActions(client, requiredActions) {
         requestBuilder,
         // Note: intentionally not passing zodSchema, name, and description for assistants API
         encrypted, // Pass the encrypted values for OAuth flow
-        useSSRFProtection: !Array.isArray(_allowedDomains) || _allowedDomains.length === 0,
+        useSSRFProtection: true,
         allowedAddresses: _allowedAddresses,
+        maxResponseBytes: appConfig?.actions?.maxResponseBytes,
         timeoutMs: getOutboundTimeoutMs(appConfig, 'actionsMs'),
       });
       if (!tool) {
@@ -859,6 +859,7 @@ async function loadToolDefinitionsWrapper({
   attachedEnvironmentOptOut,
   accessibleMcpServerNames,
   signal,
+  prefetchRepositoryInstructions = createRepositoryInstructionSource,
   upstreamTokenProvider: suppliedUpstreamTokenProvider,
   upstreamTokenProviderResolver,
 }) {
@@ -920,6 +921,17 @@ async function loadToolDefinitionsWrapper({
     persistedSelections: req.resolvedConversation?.codeWorkspaces,
     environments: req.config?.endpoints?.agents?.statefulCodeSessions?.environments,
     getAppConfig,
+  });
+  const repositoryInstructionSource = prefetchRepositoryInstructions({
+    loader: repositoryInstructionLoader,
+    enabled: codeExecutionEnabled,
+    context: resolvedCodeExecutionContext,
+    mode: agent.repositoryInstructions,
+    config: req.config?.endpoints?.agents?.repositoryInstructions,
+    signal,
+    principalId: JSON.stringify([getTenantId(), req.user.id]),
+    codeApiMaxRetryWaitMs: req.config?.endpoints?.agents?.codeApiMaxRetryWaitMs,
+    getAuthHeaders: (workerId) => getCodeApiAuthHeaders(req, workerId),
   });
   const hasMCPTools = agent.tools?.some((tool) => tool?.includes(Constants.mcp_delimiter));
   const mcpPermissionContext = createMCPPermissionContext(req);
@@ -1500,7 +1512,9 @@ async function loadToolDefinitionsWrapper({
 
   if (hasWebSearch) {
     toolContextMap[Tools.web_search] = buildWebSearchContext();
-    dynamicToolContextMap[Tools.web_search] = buildWebSearchDynamicContext(req.turnStartedAt);
+    dynamicToolContextMap[Tools.web_search] = buildWebSearchDynamicContext(
+      getPromptTime(req.config, req),
+    );
   }
 
   /**
@@ -1568,10 +1582,10 @@ async function loadToolDefinitionsWrapper({
 
   const imageFiles = tool_resources?.[EToolResources.image_edit]?.files ?? [];
   if (imageFiles.length > 0) {
-    const hasOaiImageGen = filteredTools.includes('image_gen_oai');
+    const hasOaiImageEdit = hasOpenAIImageEditTool(filteredTools);
     const hasGeminiImageGen = filteredTools.includes('gemini_image_gen');
 
-    if (hasOaiImageGen) {
+    if (hasOaiImageEdit) {
       const toolContext = buildImageToolContext({
         imageFiles,
         toolName: `${EToolResources.image_edit}_oai`,
@@ -1611,14 +1625,7 @@ async function loadToolDefinitionsWrapper({
     codeContextEntries,
     oauthActionToolNames,
     codeExecutionContext: resolvedCodeExecutionContext,
-    repositoryInstructionSource: createRepositoryInstructionSource({
-      load: repositoryInstructionLoader,
-      enabled: codeExecutionEnabled,
-      context: resolvedCodeExecutionContext,
-      principalId: JSON.stringify([getTenantId(), req.user.id]),
-      codeApiMaxRetryWaitMs: req.config?.endpoints?.agents?.codeApiMaxRetryWaitMs,
-      getAuthHeaders: (workerId) => getCodeApiAuthHeaders(req, workerId),
-    }),
+    repositoryInstructionSource,
   };
 }
 
@@ -1657,6 +1664,7 @@ async function loadAgentTools({
   codeExecutionContext: providedCodeExecutionContext,
   attachedEnvironmentOptOut,
   accessibleMcpServerNames,
+  prefetchRepositoryInstructions = createRepositoryInstructionSource,
   upstreamTokenProvider,
   upstreamTokenProviderResolver,
 }) {
@@ -1676,6 +1684,7 @@ async function loadAgentTools({
         attachedEnvironmentOptOut,
         accessibleMcpServerNames,
         signal,
+        prefetchRepositoryInstructions,
         upstreamTokenProvider,
         upstreamTokenProviderResolver,
       });
@@ -1816,10 +1825,13 @@ async function loadAgentTools({
     getAppConfig,
   });
 
-  const repositoryInstructionSource = createRepositoryInstructionSource({
-    load: repositoryInstructionLoader,
+  const repositoryInstructionSource = prefetchRepositoryInstructions({
+    loader: repositoryInstructionLoader,
     enabled: codeExecutionEnabled,
     context: codeExecutionContext,
+    mode: agent.repositoryInstructions,
+    config: req.config?.endpoints?.agents?.repositoryInstructions,
+    signal,
     principalId: JSON.stringify([getTenantId(), req.user.id]),
     codeApiMaxRetryWaitMs: req.config?.endpoints?.agents?.codeApiMaxRetryWaitMs,
     getAuthHeaders: (workerId) => getCodeApiAuthHeaders(req, workerId),
@@ -2047,7 +2059,6 @@ async function loadAgentTools({
     }
 
     const { action, encrypted, zodSchema, requestBuilder, functionSignature } = entry;
-    const _allowedDomains = appConfig?.actions?.allowedDomains;
     const _allowedAddresses = appConfig?.actions?.allowedAddresses;
     const tool = await createActionTool({
       userId: req.user.id,
@@ -2061,8 +2072,9 @@ async function loadAgentTools({
       streamId,
       jobCreatedAt,
       unattended,
-      useSSRFProtection: !Array.isArray(_allowedDomains) || _allowedDomains.length === 0,
+      useSSRFProtection: true,
       allowedAddresses: _allowedAddresses,
+      maxResponseBytes: appConfig?.actions?.maxResponseBytes,
       timeoutMs: getOutboundTimeoutMs(appConfig, 'actionsMs'),
     });
 
@@ -2673,8 +2685,9 @@ async function loadActionToolsForExecution({
       requestBuilder,
       name: toolName,
       description: functionSignature.description,
-      useSSRFProtection: !Array.isArray(allowedDomains) || allowedDomains.length === 0,
+      useSSRFProtection: true,
       allowedAddresses,
+      maxResponseBytes: appConfig?.actions?.maxResponseBytes,
       timeoutMs: getOutboundTimeoutMs(appConfig, 'actionsMs'),
     });
 

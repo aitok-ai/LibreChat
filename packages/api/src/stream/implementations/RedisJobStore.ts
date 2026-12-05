@@ -67,6 +67,7 @@ import {
 import { parseScheduleMCPCompletion } from '~/schedules/authorization/continuation';
 import { instrumentIORedisClient, RedisUseCases } from '~/cache/redisTelemetry';
 import { RecoveredSteerPayloadMismatchError } from '~/stream/SteerRecovery';
+import { recordPayload, isMemoryTelemetryActive } from '~/telemetry/memory';
 import { SCHEDULE_MCP_FAILURE_PATCH_LUA } from '../scheduleFailure';
 import { parseTerminalPersistenceOwner } from '~/stream/metadata';
 import { createCheckpointNamespace } from '~/stream/checkpoints';
@@ -5771,15 +5772,23 @@ export class RedisJobStore implements IJobStoreV2 {
     runSteps: Agents.RunStep[],
     expectedCreatedAt?: number,
   ): Promise<void> {
-    await this.redis.eval(
-      RUNSTEPS_SAVE_LUA,
-      2,
-      KEYS.runSteps(streamId),
-      KEYS.job(streamId),
-      JSON.stringify(runSteps),
-      String(this.runningStorageTtlSeconds()),
-      expectedCreatedAt != null ? String(expectedCreatedAt) : '',
-    );
+    const started = isMemoryTelemetryActive() ? performance.now() : undefined;
+    const json = JSON.stringify(runSteps);
+    try {
+      await this.redis.eval(
+        RUNSTEPS_SAVE_LUA,
+        2,
+        KEYS.runSteps(streamId),
+        KEYS.job(streamId),
+        json,
+        String(this.runningStorageTtlSeconds()),
+        expectedCreatedAt != null ? String(expectedCreatedAt) : '',
+      );
+    } finally {
+      if (started != null) {
+        recordPayload('run_step_snapshot', Buffer.byteLength(json), performance.now() - started);
+      }
+    }
   }
 
   // ===== Consumer Group Methods =====
@@ -6032,6 +6041,7 @@ export class RedisJobStore implements IJobStoreV2 {
       isRegenerate: data.isRegenerate != null ? data.isRegenerate === '1' : undefined,
       compact: data.compact != null ? data.compact === '1' : undefined,
       mcpRequestBody: data.mcpRequestBody ? JSON.parse(data.mcpRequestBody) : undefined,
+      eventProject: data.eventProject ? JSON.parse(data.eventProject) : undefined,
       userSubmittedPaths: data.userSubmittedPaths ? JSON.parse(data.userSubmittedPaths) : undefined,
       userSubmittedMessageFieldPaths: data.userSubmittedMessageFieldPaths
         ? JSON.parse(data.userSubmittedMessageFieldPaths)
@@ -6061,6 +6071,7 @@ export class RedisJobStore implements IJobStoreV2 {
         data.isNewConversation != null ? data.isNewConversation === '1' : undefined,
       retentionExpiresAt: data.retentionExpiresAt ?? undefined,
       messageHistoryRevision: data.messageHistoryRevision ?? undefined,
+      conversationCreatedAt: data.conversationCreatedAt || undefined,
       responseCheckpointConfigJSON: data.responseCheckpointConfigJSON || undefined,
       agentEventDeliveryKey: data.agentEventDeliveryKey || undefined,
       agentEventInvocationKey: data.agentEventInvocationKey || undefined,
@@ -6154,6 +6165,13 @@ export class RedisJobStore implements IJobStoreV2 {
       providerAbortReady:
         data.providerAbortReady != null ? data.providerAbortReady === '1' : undefined,
       providerExecutionId: data.providerExecutionId || undefined,
+      queuedCompaction:
+        data.queuedCompaction === 'open' ||
+        data.queuedCompaction === 'queued' ||
+        data.queuedCompaction === 'claimed' ||
+        data.queuedCompaction === 'closed'
+          ? data.queuedCompaction
+          : undefined,
       providerExecutionStartedId: data.providerExecutionStartedId || undefined,
       providerExecutionOwnerId: data.providerExecutionOwnerId || undefined,
       providerDrained: data.providerDrained != null ? data.providerDrained === '1' : undefined,

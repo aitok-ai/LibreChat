@@ -4,10 +4,20 @@ const {
   createWatches,
   createEventLogs,
   createConnections,
+  createTriggerRuns,
   createSubscriptions,
 } = require('@librechat/data-schemas');
-const { createProviders, createIngressHandler, createProxyAwareFetch } = require('@librechat/api');
-const { enqueueAgentTrigger } = require('~/server/services/Agents/triggers');
+const {
+  createCancel,
+  createProviders,
+  createTokenStore,
+  GenerationJobManager,
+  createIngressHandler,
+  createProxyAwareFetch,
+} = require('@librechat/api');
+const { listAgentEventItemDeliveries } = require('~/models');
+const stop = require('~/server/services/Agents/stop');
+const { enqueueAgentTrigger, joinAgentTriggerBatch } = require('~/server/services/Agents/triggers');
 const { getAppConfig } = require('~/server/services/Config/app');
 
 const router = express.Router();
@@ -31,11 +41,21 @@ const receive = createIngressHandler({
     release: watches.release,
   },
   enqueue: enqueueAgentTrigger,
+  join: joinAgentTriggerBatch,
   log: createEventLogs(mongoose),
   providers: createProviders({
     fetch: createProxyAwareFetch(),
     secrets: connections.secrets,
     credentials: connections,
+    tokens: createTokenStore({ connections, subscriptions, watches, env: process.env }),
+  }),
+  // A person asking an item to stop ends its running turn, as the owner's Stop in the chat does.
+  cancel: createCancel({
+    runs: createTriggerRuns(mongoose),
+    queued: listAgentEventItemDeliveries,
+    jobs: GenerationJobManager,
+    getAppConfig,
+    stop,
   }),
 });
 

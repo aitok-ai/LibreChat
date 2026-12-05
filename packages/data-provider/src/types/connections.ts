@@ -88,24 +88,119 @@ export interface Connection {
    * share it is held there, like an agent's or a prompt's. Absent from an older server.
    */
   resourceId?: string;
+  /**
+   * What kind of credential it is, where the provider has more than one: `github_token` for a
+   * GitHub account's own token. Absent, the provider's one kind (see `connectionKind`).
+   */
+  kind?: ConnectionKind;
+  /**
+   * A token connection being removed: its webhooks are being deleted, and then it is gone. It
+   * takes no deliveries meanwhile.
+   */
+  removing?: boolean;
 }
 
 /**
- * What kind of credential a connection is. Today each provider has one kind, so it is read
- * from the provider; the reserved kinds are the ones later connection types add.
+ * What kind of credential a connection is. An install of the deployment's app (`github_app`,
+ * `linear_app`), a webhook source (`webhook`), or a GitHub account's own token whose repository
+ * and organization webhooks the deployment creates (`github_token`). `linear_key` is reserved.
  */
-export type ConnectionKind =
-  | 'github_app'
-  | 'linear_app'
-  | 'webhook'
-  | 'github_token'
-  | 'linear_key';
+export const connectionKinds = [
+  'github_app',
+  'linear_app',
+  'webhook',
+  'github_token',
+  'linear_key',
+] as const;
+export type ConnectionKind = (typeof connectionKinds)[number];
 
-/** The kind of a stored connection, from its provider. */
-export function connectionKind(connection: Pick<Connection, 'provider'>): ConnectionKind {
+/**
+ * The kinds a deployment allows when `endpoints.agents.events.connections.kinds` is unset: the
+ * ones every deployment had before kinds could be chosen. A token connection is opt-in.
+ */
+export const DEFAULT_CONNECTION_KINDS: readonly ConnectionKind[] = [
+  'github_app',
+  'linear_app',
+  'webhook',
+];
+
+/** The kind of a stored connection: its own where it names one, else its provider's. */
+export function connectionKind(connection: Pick<Connection, 'provider' | 'kind'>): ConnectionKind {
+  if (connection.kind != null) return connection.kind;
   if (connection.provider === 'github') return 'github_app';
   if (connection.provider === 'linear') return 'linear_app';
   return 'webhook';
+}
+
+/** The longest token a token connection takes. */
+export const CONNECTION_TOKEN_MAX_LENGTH = 512;
+
+/**
+ * Adding a GitHub token connection: the token, which is stored encrypted and never shown again,
+ * and an optional display name; the account's login when absent.
+ */
+export const connectionTokenSchema = z.object({
+  token: z.string().trim().min(1).max(CONNECTION_TOKEN_MAX_LENGTH),
+  name: connectionNameSchema.optional(),
+});
+export type ConnectionTokenRequest = z.infer<typeof connectionTokenSchema>;
+
+/**
+ * How one of a token connection's webhooks stands, as the last reconcile left it:
+ * - `active`: GitHub holds it with the events its subscriptions need.
+ * - `pending`: a subscription needs it and it has not been made yet.
+ * - `failed`: GitHub refused to make or change it; `error` says why.
+ */
+export type ConnectionHookStatus = 'active' | 'pending' | 'failed';
+
+/**
+ * Why GitHub refused a token connection's webhook:
+ * - `forbidden`: the token may not manage that repository's or organization's webhooks.
+ * - `missing`: GitHub has no such repository or organization, or the token cannot see it.
+ * - `credential`: GitHub no longer accepts the token.
+ * - `limited`: GitHub is rate limiting the token; tried again on a later pass.
+ * - `unavailable`: GitHub could not be asked; tried again on a later pass.
+ */
+export type ConnectionHookError =
+  | 'forbidden'
+  | 'missing'
+  | 'credential'
+  | 'limited'
+  | 'unavailable';
+
+/** One of a token connection's webhooks: where it is, and how it stands. Never its secret. */
+/**
+ * What GitHub said a token lacks to manage webhooks, read from its response headers and named
+ * for the UI, never GitHub's own text: a fine-grained token's permission (`repository_hooks`,
+ * shown as Webhooks; `organization_hooks`, an organization's Webhooks), or a classic token's
+ * scope (`admin:repo_hook`, `admin:org_hook`).
+ */
+export const connectionHookNeeds = [
+  'repository_hooks',
+  'organization_hooks',
+  'admin:repo_hook',
+  'admin:org_hook',
+] as const;
+export type ConnectionHookNeed = (typeof connectionHookNeeds)[number];
+
+/**
+ * Where a token connection may not make a webhook a subscription needs, and what its token
+ * lacks there when GitHub said: the `detail` of a `subscription_hooks` refusal.
+ */
+export interface ConnectionHookRefusal {
+  target: string;
+  need?: ConnectionHookNeed;
+}
+
+export interface ConnectionHook {
+  /** `owner/name` for a repository's webhook; `owner` alone for an organization's. */
+  target: string;
+  /** The GitHub events it delivers, as GitHub names them. */
+  events: string[];
+  status: ConnectionHookStatus;
+  error?: ConnectionHookError;
+  /** For a `forbidden` one, what the token lacks, where GitHub said. */
+  need?: ConnectionHookNeed;
 }
 
 /** Who owns a connection and what the caller may do with it, as the setup list shows it. */
@@ -122,6 +217,8 @@ export interface ConnectionAccess {
 export interface ConnectionChoice {
   id: string;
   provider: ConnectionProvider;
+  /** Its kind, where the provider has more than one, such as a GitHub token connection. */
+  kind?: ConnectionKind;
   /** The provider-side account the app is installed on, by name. */
   account: string;
   status: ConnectionStatus;
@@ -155,11 +252,20 @@ export const ConnectionError = {
   rotating: 'CONNECTION_SOURCE_ROTATING',
   /** A source holds one secret, which cannot be retired: with none it would verify nothing. */
   single: 'CONNECTION_SOURCE_SINGLE',
+  /** The deployment does not allow connections of this kind. */
+  kind: 'CONNECTION_KIND_DISABLED',
+  /** GitHub does not accept the token, or it cannot read the account it belongs to. */
+  token: 'CONNECTION_TOKEN_INVALID',
 } as const;
 export type ConnectionErrorCode = (typeof ConnectionError)[keyof typeof ConnectionError];
 
 /** A connection as the admin API describes it: everything but the tenant, which is the caller's. */
-export type AdminConnection = Omit<Connection, 'tenantId'> & { access?: ConnectionAccess };
+export type AdminConnection = Omit<Connection, 'tenantId'> & {
+  access?: ConnectionAccess;
+  operatorSuspended?: boolean;
+  /** A token connection's webhooks, as the last reconcile left them. */
+  hooks?: ConnectionHook[];
+};
 
 /** One provider a connection can be made to by installing the deployment's app. */
 export interface ConnectionSetup {
@@ -187,6 +293,16 @@ export interface AdminConnections {
    * from a server that predates it: `ingress` and `configured` then describe GitHub alone.
    */
   providers?: ConnectionSetup[];
+  /**
+   * Whether the caller may add a GitHub token connection: events are on and the deployment
+   * allows the `github_token` kind. Absent from a server that predates it.
+   */
+  tokens?: boolean;
+  /**
+   * Where a GitHub account connection starts a sign-in with GitHub, when the deployment offers
+   * one; pasting a token stays the other way. Absent where sign-in is not offered.
+   */
+  tokenSignIn?: string;
 }
 
 /** Which provider's install to start; GitHub when absent. */

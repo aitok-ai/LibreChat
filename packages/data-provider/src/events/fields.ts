@@ -95,7 +95,7 @@ export const ASSOCIATIONS = [
 /** The author's relation to the repository, as GitHub reports it on reviews and comments. */
 const ASSOCIATION = tested('actor.association', 'enum', 'safe', ASSOCIATIONS);
 
-/** What every GitHub event about a pull request or its conversation names. */
+/** What every GitHub event about a pull request, an issue, or its conversation names. */
 const GITHUB: EventField[] = [
   folded(field('repo', 'string', 'safe', 'repo')),
   field('number', 'number', 'safe', 'number'),
@@ -161,6 +161,10 @@ export const EVENT_FIELDS: Readonly<Record<AgentEventType, readonly EventField[]
     field('base', 'string', 'safe', 'branch'),
     field('outcome', 'enum', 'safe', 'state', CLOSE_OUTCOMES),
   ],
+  // An issue is opened or reopened: its author's own words are its body.
+  'github.issues.opened': [...GITHUB, BODY, ASSOCIATION],
+  'github.issues.reopened': [...GITHUB, BODY, ASSOCIATION],
+  'github.issues.commented': [...GITHUB, BODY, ASSOCIATION],
   // A sender's own name for its event is chosen by whoever holds the source's secret, which is
   // the trust a webhook source rests on. Its body is whatever it posted.
   [WEBHOOK_EVENT_TYPE]: [
@@ -171,6 +175,8 @@ export const EVENT_FIELDS: Readonly<Record<AgentEventType, readonly EventField[]
   'linear.issue.create': [...LINEAR, BODY],
   'linear.issue.update': [...LINEAR, BODY],
   'linear.comment.create': [...LINEAR, BODY],
+  'linear.agent_session.created': [...LINEAR, BODY],
+  'linear.agent_session.prompted': [...LINEAR, BODY],
 };
 
 /** The fields one event type exposes; none for a type the catalog does not list. */

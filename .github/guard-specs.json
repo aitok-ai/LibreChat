@@ -49,6 +49,7 @@
       "packages/chat/src/components/",
       "packages/client/src/components/"
     ],
+    "client/src/lib/assets/__tests__/inlineRecovery.spec.ts": ["client/index.html"],
     "client/src/lib/assets/__tests__/recovery.spec.tsx": ["client/index.html"],
     "client/src/style.spec.ts": [
       "client/src/style.css",
@@ -77,6 +78,7 @@
     "packages/api/src/channels/deployment.spec.ts": [".env.example"],
     "packages/api/src/code/agent.spec.ts": ["api/", "packages/api/src/"],
     "packages/api/src/code/setup/bridge.spec.ts": ["vendor/code/"],
+    "packages/api/src/files/documents/crud.spec.ts": ["packages/api/src/files/documents/"],
     "packages/api/src/files/documents/html.spec.ts": ["packages/api/src/files/documents/"],
     "packages/api/src/files/documents/libreoffice.spec.ts": ["packages/api/src/files/documents/"],
     "packages/api/src/files/documents/spreadsheet.spec.ts": ["packages/api/src/files/documents/"],

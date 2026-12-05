@@ -59,7 +59,11 @@ export { default as SplitText } from './SplitText';
 export { default as PixelCard } from './PixelCard';
 export { default as FileUpload } from './FileUpload';
 export { default as MultiSelect } from './MultiSelect';
-export { default as DropdownPopup, dropdownItemSpacing } from './DropdownPopup';
+export {
+  default as DropdownPopup,
+  dropdownItemSpacing,
+  dropdownPanelClasses,
+} from './DropdownPopup';
 export { default as DelayedRender } from './DelayedRender';
 export { default as CustomIcon } from './CustomIcon';
 export { default as ThemeSelector } from './ThemeSelector';
@@ -90,3 +94,6 @@ export type {
   DataTableProps as VirtualizedDataTableProps,
 } from './DataTable/DataTable.types';
 export { floatingLabel } from './floating';
+
+export { IconMotion } from './IconMotion';
+export { ActionIcon } from './IconMotion/ActionIcon';

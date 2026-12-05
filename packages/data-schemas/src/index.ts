@@ -12,6 +12,9 @@ export * from './schema';
 export * from './utils';
 export * from './roles/changes';
 export { createModels } from './models';
+export { startPlaygroundRepair } from './methods/playgroundRepair';
+export { playgroundHistory, PlaygroundHistoryBusy } from './methods/playgroundHistory';
+export type { PlaygroundHistory } from './methods/playgroundHistory';
 export { createSlackWorkspaceStorage } from './methods/slackWorkspace';
 export { createSlackRouteStorage } from './methods/slackRoute';
 export { createSlackDispatchStorage } from './methods/slackDispatch';
@@ -36,7 +39,7 @@ export {
   createScheduleMCPConsentStorage,
 } from './methods/runGrant';
 export { createTriggerRuns } from './methods/triggerRun';
-export type { TriggerRuns } from './methods/triggerRun';
+export type { TriggerRuns, TriggerRunAnswering, TriggerRunStopping } from './methods/triggerRun';
 export { createConnections } from './methods/connection';
 export type {
   Held,
@@ -54,7 +57,11 @@ export type {
   ConnectionRef,
   ConnectionBound,
   ConnectionBinding,
+  ConnectionView,
+  TokenDraft,
+  HeldToken,
 } from './methods/connection';
+export type { StoredHook } from './models/connection';
 export { createSubscriptions } from './methods/subscription';
 export type {
   Subscriptions,
@@ -126,6 +133,7 @@ export {
   premiumTokenValues,
   defaultRate,
   createTxMethods,
+  getEndpointTokenConfigEntry,
   permissionBitSupersets,
   PERM_BITS_WRITE_ATTEMPTS,
   partitionIssues,
@@ -155,6 +163,14 @@ export {
   createMCPAuthorizationFenceRetryStorage,
   MAX_MCP_AUTHORITY_TARGETS,
   InvalidAvailableProjectFilesCursorError,
+  InvalidFileCursorError,
+  encodeFileCursor,
+  decodeFileCursor,
+  buildCursorPredicate,
+  FILE_LIST_SORT_FIELDS,
+  TRASH_SORT_FIELDS,
+  SORT_ORDERS,
+  ChatProjectError,
   parseAvailableProjectFilesCursor,
   MAX_AVAILABLE_PROJECT_FILES_LIMIT,
   DEFAULT_AVAILABLE_PROJECT_FILES_LIMIT,

@@ -100,6 +100,10 @@ const messageSchema: Schema<IMessage> = new Schema(
       type: Boolean,
       default: false,
     },
+    playgroundEdge: { type: String, select: false },
+    playgroundSequence: { type: Number, select: false },
+    playgroundTurn: { type: String, select: false },
+    playgroundOrigin: { type: Boolean },
     checkpointReservation: {
       type: new Schema({ token: String, scope: String, until: Date }, { _id: false }),
       select: false,
@@ -232,6 +236,8 @@ const messageSchema: Schema<IMessage> = new Schema(
             /** A pull request's repository and number; absent on any other item, which has `item`. */
             repo: String,
             number: Number,
+            /** `issue` when the repository and number name an issue; absent for a pull request. */
+            kind: { type: String, enum: ['issue'] },
             /** The item as its provider spells it, on an event that is not about a pull request. */
             item: String,
             actor: { type: String, required: true },
@@ -243,13 +249,17 @@ const messageSchema: Schema<IMessage> = new Schema(
             sha: String,
             branch: String,
             labels: { type: [String], default: undefined },
-            /** The other events a turn answers at once, each about the same pull request. */
+            /** Members about another item carry its identity; others inherit the root's. */
             more: {
               type: [
                 {
                   _id: false,
                   type: { type: String, required: true },
                   occurredAt: { type: Date, required: true },
+                  repo: String,
+                  number: Number,
+                  kind: { type: String, enum: ['issue'] },
+                  item: String,
                   actor: { type: String, required: true },
                   bot: Boolean,
                   url: String,

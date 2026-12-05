@@ -14,11 +14,14 @@ const EDITABLE = [
   'when',
   'target',
   'group',
+  'after',
   'prompt',
   'actors',
   'bots',
   'cap',
   'window',
+  'codeWorkspaces',
+  'chatProjectId',
   'enabled',
   'watch',
 ] as const;
@@ -110,6 +113,12 @@ export type Subscriptions = {
    * reads the connection's own tenant whatever scope the caller is in.
    */
   count: (connection: Pick<Connection, 'id' | 'tenantId'>) => Promise<number>;
+  /**
+   * Every enabled subscription on a connection, whatever it listens for: what a token
+   * connection's webhooks have to deliver. Like `match`, it reads the connection's own tenant
+   * whatever scope the caller is in.
+   */
+  listening: (connection: Pick<Connection, 'id' | 'tenantId'>) => Promise<Subscription[]>;
 };
 
 function view(row: SubscriptionRecord): Subscription {
@@ -124,11 +133,14 @@ function view(row: SubscriptionRecord): Subscription {
     ...(row.when != null && { when: row.when }),
     target: row.target,
     ...(row.group != null && { group: row.group }),
+    ...(row.after != null && row.after.length > 0 && { after: row.after }),
     prompt: row.prompt,
     actors: row.actors,
     bots: row.bots,
     ...(row.cap != null && { cap: row.cap }),
     ...(row.window != null && { window: row.window }),
+    ...(row.codeWorkspaces != null && { codeWorkspaces: row.codeWorkspaces }),
+    ...(row.chatProjectId != null && { chatProjectId: row.chatProjectId }),
     enabled: row.enabled,
     watch: row.watch === true,
     revision: row.revision,
@@ -172,11 +184,14 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
       when: draft.when,
       target: draft.target,
       group: draft.group,
+      after: draft.after,
       prompt: draft.prompt,
       actors: draft.actors,
       bots: draft.bots,
       cap: draft.cap,
       window: draft.window,
+      codeWorkspaces: draft.codeWorkspaces,
+      chatProjectId: draft.chatProjectId,
       enabled: draft.enabled,
       watch: draft.watch === true,
       revision: 0,
@@ -277,6 +292,21 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
     });
   }
 
+  async function listening(
+    connection: Pick<Connection, 'id' | 'tenantId'>,
+  ): Promise<Subscription[]> {
+    return runAsSystem(async () => {
+      const rows = await Model.find({
+        connection: connection.id,
+        enabled: true,
+        ...(connection.tenantId
+          ? { tenantId: connection.tenantId }
+          : tenantPartitionFilter('Subscription listening')),
+      }).lean<SubscriptionRecord[]>();
+      return rows.map(view);
+    });
+  }
+
   async function take(
     id: string,
     owner: string,
@@ -352,5 +382,5 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
     );
   }
 
-  return { create, get, list, update, remove, purge, match, take, tally, count };
+  return { create, get, list, update, remove, purge, match, listening, take, tally, count };
 }

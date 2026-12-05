@@ -4,6 +4,7 @@ import type {
   SubscriptionTestResult,
   EventActivityPage,
   EventSourceCreateRequest,
+  ConnectionTokenRequest,
   ConnectionBindRequest,
   DeadLetterParams,
   InstallProvider,
@@ -37,6 +38,39 @@ export function useEventSubscriptions(agentId?: string) {
       retry: false,
       refetchOnWindowFocus: false,
       select: (res) => res.subscriptions,
+    },
+  );
+}
+
+/**
+ * Every event subscription the caller owns, across their agents, with what the deployment says
+ * of them (the actor rules it can decide, whether it fills in placeholders).
+ */
+export function useAllEventSubscriptions(enabled = true) {
+  return useQuery<SubscriptionsResponse>(
+    [QueryKeys.agentEventSubscriptions, null],
+    () => dataService.getAgentEventSubscriptions(),
+    { enabled, retry: false, refetchOnWindowFocus: false },
+  );
+}
+
+/**
+ * What the latest events did across every subscription the caller owns, or, with `tenant`,
+ * across the tenant's for whoever manages events, the latest first and page by page.
+ */
+export function useEventActivityFeed(scope: 'mine' | 'tenant', enabled = true) {
+  return useInfiniteQuery<EventActivityPage>(
+    [QueryKeys.agentEventActivity, scope],
+    ({ pageParam }) =>
+      scope === 'tenant'
+        ? dataService.getAgentEventSetupActivity(pageParam as string | undefined)
+        : dataService.getAgentEventActivity(pageParam as string | undefined),
+    {
+      enabled,
+      retry: false,
+      refetchOnWindowFocus: true,
+      refetchOnMount: 'always',
+      getNextPageParam: (last) => last.next,
     },
   );
 }
@@ -163,6 +197,7 @@ export function staleEventRuns(queryClient: QueryClient): void {
   void queryClient.invalidateQueries([QueryKeys.agentEventSubscriptionRuns]);
   // An open activity list shows the same runs, so it reads them again too.
   void queryClient.invalidateQueries([QueryKeys.agentEventSubscriptionActivity]);
+  void queryClient.invalidateQueries([QueryKeys.agentEventActivity]);
 }
 
 /** The connections of the caller's tenant a subscription can listen to. */
@@ -178,6 +213,8 @@ export function useEventSubscriptionMutations(agentId?: string) {
   const queryClient = useQueryClient();
   const refresh = () => {
     void queryClient.invalidateQueries([QueryKeys.agentEventSubscriptions, agentId]);
+    // The Events page lists every agent's subscriptions together.
+    void queryClient.invalidateQueries([QueryKeys.agentEventSubscriptions, null]);
     // An edit can leave a grant behind, so every grant this agent's subscriptions hold is read again.
     void queryClient.invalidateQueries([QueryKeys.agentEventSubscriptionGrant]);
     // Whether a watch is live or paused follows its subscription, so every conversation's list is read again.
@@ -347,6 +384,37 @@ export function useEventSetupMutations() {
     { onSettled: refresh },
   );
   return { install, mark, remove };
+}
+
+/**
+ * Adding a GitHub token connection sends the token. The mutation keeps nothing once it settles
+ * (`cacheTime: 0`), and the form resets it, so the token is held no longer than it is typed.
+ */
+export function useEventTokenMutations() {
+  const queryClient = useQueryClient();
+  const refresh = () => refreshConnections(queryClient);
+  const create = useMutation(
+    [MutationKeys.createAgentEventToken],
+    (payload: ConnectionTokenRequest) => dataService.createAgentEventTokenConnection(payload),
+    { onSettled: refresh, cacheTime: 0 },
+  );
+  const remove = useMutation(
+    [MutationKeys.removeAgentEventToken],
+    (id: string) => dataService.removeAgentEventTokenConnection(id),
+    { onSettled: refresh },
+  );
+  /** Drops every settled add, and the token it sent, from the page and the mutation cache. */
+  const forget = () => {
+    create.reset();
+    const cache = queryClient.getMutationCache();
+    for (const held of cache.findAll({
+      mutationKey: [MutationKeys.createAgentEventToken],
+      exact: true,
+    })) {
+      if (held.state.status !== 'loading') cache.remove(held);
+    }
+  };
+  return { create, remove, forget };
 }
 
 /** The tenant's webhook sources. None of them carries a secret. Needs `read:events`. */

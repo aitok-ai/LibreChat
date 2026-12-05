@@ -2,6 +2,7 @@ import type { EventActivityOutcome } from 'librechat-data-provider';
 import type { FilterQuery } from 'mongoose';
 import type { EventLogRecord } from '~/models/eventLog';
 import { EVENT_LOG_LABEL_MAX_LENGTH, EVENT_LOG_URL_MAX_LENGTH } from '~/models/eventLog';
+import { tenantPartitionFilter } from '~/models/plugins/tenantIsolation';
 import { runAsSystem, tenantStorage } from '~/config/tenantContext';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
 import { createAgentEventLogModel } from '~/models/eventLog';
@@ -56,11 +57,15 @@ export interface EventLogCursor {
   key: string;
 }
 
-export interface EventLogScope {
-  subscription: string;
-  /** The subscription's owner; absent for a reader allowed every owner's entries. */
-  owner?: string;
-}
+/**
+ * Whose entries a read covers: one subscription's (its owner's, or every owner's for a reader
+ * allowed them), every subscription of one owner, or every entry of the caller's tenant
+ * partition for a reader allowed all of them. There is no scope with nothing named.
+ */
+export type EventLogScope =
+  | { subscription: string; owner?: string }
+  | { owner: string; subscription?: undefined }
+  | { tenant: true };
 
 export type EventLogs = {
   /**
@@ -79,7 +84,7 @@ export type EventLogs = {
    */
   list: (
     scope: EventLogScope,
-    page: { before?: EventLogCursor; limit: number },
+    page: { before?: EventLogCursor; limit: number; connections?: readonly string[] },
   ) => Promise<EventLogEntry[]>;
   /** Removes one owner's subscription's entries, as the subscription itself is removed. */
   forget: (subscription: string, owner: string) => Promise<void>;
@@ -225,16 +230,29 @@ export function createEventLogs(mongoose: typeof import('mongoose')): EventLogs 
 
   async function list(
     scope: EventLogScope,
-    page: { before?: EventLogCursor; limit: number },
+    page: { before?: EventLogCursor; limit: number; connections?: readonly string[] },
   ): Promise<EventLogEntry[]> {
-    const { before } = page;
-    const filter: FilterQuery<EventLogRecord> = {
-      subscription: scope.subscription,
-      ...(scope.owner != null && { user: scope.owner }),
-      ...(before != null && {
-        $or: [{ at: { $lt: before.at } }, { at: before.at, key: { $lt: before.key } }],
-      }),
-    };
+    const { before, connections } = page;
+    if (connections?.length === 0) return [];
+    const scoped: FilterQuery<EventLogRecord> =
+      'tenant' in scope
+        ? tenantPartitionFilter('eventLog.list')
+        : {
+            ...(scope.subscription != null && { subscription: scope.subscription }),
+            ...(scope.owner != null && { user: scope.owner }),
+          };
+    // Joined, never spread together: the tenantless partition is itself an `$or`, which the
+    // cursor's `$or` would otherwise replace, dropping the tenant out of the read.
+    const filter: FilterQuery<EventLogRecord> =
+      before == null
+        ? scoped
+        : {
+            $and: [
+              scoped,
+              { $or: [{ at: { $lt: before.at } }, { at: before.at, key: { $lt: before.key } }] },
+            ],
+          };
+    if (connections != null) filter.connection = { $in: connections };
     const rows = await Model.find(filter)
       .sort({ at: -1, key: -1 })
       .limit(page.limit)

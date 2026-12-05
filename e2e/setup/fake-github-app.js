@@ -15,7 +15,22 @@
  *   GET  /api/v3/repos/:owner/:name/installation               the install that holds it, or 404
  *   GET  /api/v3/repos/:owner/:name/collaborators/:login/permission
  *   GET  /api/v3/app/hook/deliveries                           no failed deliveries, ever
+ *   POST /api/v3/repositories/:id/issues/:n/comments           an agent's answer, kept to read back
+ *   POST /api/v3/repositories/:id/pulls/:n/comments/:c/replies  one under a review comment
  *   POST /login/oauth/access_token                             a user token for `CODE`
+ *
+ * And what a GitHub token connection asks with an account's own token. `TOKEN` is fine-grained
+ * with Webhooks (read and write) and without Administration, as the connect form asks for: the
+ * repository reads `permissions.admin: false` and its webhooks are still the token's to manage.
+ * `TOKEN_WITHOUT_WEBHOOKS` is the same account's token without Webhooks, refused on every hook:
+ *
+ *   GET    /api/v3/user                                        the account the token is
+ *   GET    /api/v3/repos/:owner/:name/hooks?per_page&page      its webhooks, paged with `Link`
+ *   POST   /api/v3/repos/:owner/:name/hooks                    makes one; 422 for an address held
+ *   PATCH  /api/v3/repos/:owner/:name/hooks/:id                changes one
+ *   DELETE /api/v3/repos/:owner/:name/hooks/:id                deletes one
+ *   GET    /__hooks                                            every webhook made, with its secret
+ *   DELETE /__hooks                                            forgets them, between scenarios
  *
  * Everything is fixed: one app, one install on one organization, one repository it holds, one
  * public repository it only reads (so a watch on it is refused, as GitHub sends no events from a
@@ -34,6 +49,69 @@ const WRITERS = new Set(['example-author', 'example-reviewer', 'example-maintain
 /** The authorization code the fake redeems; any other is refused the way GitHub refuses one. */
 const CODE = 'e2e-events-code';
 const API = '/api/v3';
+/** The comments posted back, oldest first, for a scenario to read through `/__comments`. */
+const comments = [];
+/** The account's own token a token connection is added with; any other is refused as GitHub does. */
+const TOKEN = 'ghp_e2eEventsAccountToken';
+const TOKEN_WITHOUT_WEBHOOKS = 'ghp_e2eEventsTokenWithoutWebhooks';
+const ACCOUNT_USER = { id: 5103, login: 'example-maintainer' };
+/** Webhooks made on the held repository, in order. */
+const hooks = [];
+let nextHook = 1;
+
+function hookRoute({ host, method, url, json, rest, token }) {
+  if (token === TOKEN_WITHOUT_WEBHOOKS) {
+    // As GitHub answered the live test: 404, naming the permission it would have accepted.
+    return [
+      404,
+      { message: 'Not Found' },
+      {
+        'x-accepted-github-permissions': `repository_hooks=${method === 'GET' ? 'read' : 'write'}`,
+      },
+    ];
+  }
+  if (token !== TOKEN) {
+    return [401, { message: 'Bad credentials' }];
+  }
+  const id = rest === '' ? null : Number(rest.slice(1));
+  if (rest === '' && method === 'GET') {
+    const size = Number(url.searchParams.get('per_page') ?? '30');
+    const page = Number(url.searchParams.get('page') ?? '1');
+    const slice = hooks.slice((page - 1) * size, page * size);
+    const more = page * size < hooks.length;
+    const next = `https://${host}${url.pathname}?per_page=${size}&page=${page + 1}`;
+    return [200, slice, more ? { link: `<${next}>; rel="next"` } : {}];
+  }
+  if (rest === '' && method === 'POST') {
+    const address = json?.config?.url;
+    if (hooks.some((hook) => hook.config.url === address)) {
+      return [422, { message: 'Validation Failed', errors: [{ message: 'Hook already exists' }] }];
+    }
+    const made = {
+      id: nextHook++,
+      active: json?.active !== false,
+      events: json?.events ?? [],
+      config: { ...json?.config },
+    };
+    hooks.push(made);
+    return [201, made];
+  }
+  const found = hooks.find((hook) => hook.id === id);
+  if (found == null) {
+    return [404, { message: 'Not Found' }];
+  }
+  if (method === 'PATCH') {
+    found.events = json?.events ?? found.events;
+    found.active = json?.active !== false;
+    found.config = { ...found.config, ...json?.config };
+    return [200, found];
+  }
+  if (method === 'DELETE') {
+    hooks.splice(hooks.indexOf(found), 1);
+    return [204, null];
+  }
+  return null;
+}
 
 function installationRoute(method, rest) {
   if (rest === '' && method === 'GET') {
@@ -61,6 +139,8 @@ function repositoryRoute(host, rest) {
         full_name: REPOSITORY.name,
         private: true,
         html_url: `https://${host}/${REPOSITORY.name}`,
+        // A token scoped to webhooks holds no Administration: GitHub reads that as `admin: false`.
+        permissions: { admin: false, push: true, pull: true },
       },
     ];
   }
@@ -72,12 +152,48 @@ function repositoryRoute(host, rest) {
   return [200, { permission: WRITERS.has(login) ? 'write' : 'read', user: { login } }];
 }
 
+/** A comment posted on the held repository: kept as GitHub would show it, by its target. */
+function commentRoute(rest, raw) {
+  const posted =
+    /^\/repositories\/(\d+)\/issues\/(\d+)\/comments$/.exec(rest) ??
+    /^\/repositories\/(\d+)\/pulls\/(\d+)\/comments\/(\d+)\/replies$/.exec(rest);
+  if (posted == null) {
+    return null;
+  }
+  if (Number(posted[1]) !== REPOSITORY.id) {
+    return [404, { message: 'Not Found' }];
+  }
+  let body;
+  try {
+    body = JSON.parse(raw ?? '').body;
+  } catch {
+    body = undefined;
+  }
+  if (typeof body !== 'string') {
+    return [422, { message: 'Validation Failed' }];
+  }
+  comments.push({
+    repo: REPOSITORY.name,
+    number: Number(posted[2]),
+    ...(posted[3] != null && { thread: Number(posted[3]) }),
+    body,
+  });
+  return [201, { id: comments.length }];
+}
+
 /**
  * The answer to one request as `[status, body]`, or `null` when it is not the app's to answer.
- * `form` is the parsed body of a form post, when there was one.
+ * `form` is the parsed body of a form post, when there was one; `raw` is the body as sent.
  */
-function appRoute({ host, method, url, form }) {
+function appRoute({ host, method, url, form, json, raw, token }) {
   const path = url.pathname;
+  if (path === '/__hooks') {
+    if (method === 'DELETE') {
+      hooks.length = 0;
+      return [200, { ok: true }];
+    }
+    return method === 'GET' ? [200, hooks] : null;
+  }
   if (path === '/login/oauth/access_token' && method === 'POST') {
     return form?.get('code') === CODE
       ? [200, { access_token: 'ghu_e2eEventsUser', token_type: 'bearer', scope: '' }]
@@ -87,6 +203,9 @@ function appRoute({ host, method, url, form }) {
     return null;
   }
   const rest = path.slice(API.length);
+  if (rest.startsWith('/repositories/') && method === 'POST') {
+    return commentRoute(rest, raw);
+  }
   if (rest === '/app' && method === 'GET') {
     return [200, { id: 1, slug: APP_SLUG, html_url: `https://${host}/github-apps/${APP_SLUG}` }];
   }
@@ -98,6 +217,15 @@ function appRoute({ host, method, url, form }) {
   }
   if (rest === `/user/memberships/orgs/${ACCOUNT.login}` && method === 'GET') {
     return [200, { state: 'active', role: 'admin', organization: ACCOUNT }];
+  }
+  if (rest === '/user' && method === 'GET') {
+    return token === TOKEN || token === TOKEN_WITHOUT_WEBHOOKS
+      ? [200, ACCOUNT_USER]
+      : [401, { message: 'Bad credentials' }];
+  }
+  const hooksPath = `/repos/${REPOSITORY.name}/hooks`;
+  if (rest === hooksPath || rest.startsWith(`${hooksPath}/`)) {
+    return hookRoute({ host, method, url, json, rest: rest.slice(hooksPath.length), token });
   }
   const install = `/app/installations/${INSTALLATION}`;
   if (rest.startsWith(install)) {
@@ -116,6 +244,7 @@ function appRoute({ host, method, url, form }) {
 
 module.exports = {
   appRoute,
+  comments,
   APP_SLUG,
   INSTALLATION,
   ACCOUNT,
@@ -123,4 +252,6 @@ module.exports = {
   OUTSIDE,
   WRITERS,
   CODE,
+  TOKEN,
+  TOKEN_WITHOUT_WEBHOOKS,
 };

@@ -9,9 +9,13 @@ export * from './checkpointer';
 export * from './checkpoints/deletion';
 export * from './compatibility';
 export * from './compaction';
+export * from './stop';
 export * from './queuedCompaction';
 export * from './contact';
+export * from './content';
 export * from './context';
+export * from './contextUpdates';
+export * from './historyPrompt';
 export * from './control';
 export * from './conversation';
 export * from './creates';
@@ -23,6 +27,12 @@ export * from './eventRetention';
 export * from './envelope';
 export * from './authority';
 export * from './events/subject';
+export {
+  canPersistEventFireError,
+  getInitializedAgentJobMetadata,
+  persistEventTurnSnapshot,
+  shouldPersistEventInitializationError,
+} from './events/project';
 export * from './events/reconcile';
 export { createRedeliverer } from './events/redeliver';
 export type { Redeliverer, RedeliverDeps } from './events/redeliver';
@@ -38,8 +48,13 @@ export type {
 export * from './events/handlers';
 export * from './events/setup';
 export * from './events/sources';
+export * from './events/tokens';
 export * from './events/receive';
 export { createProviders } from './events/providers';
+export { createAnswerReader, createReplySources } from './events/reply';
+export type { ReplyDeps } from './events/reply';
+export { createCancel } from './events/cancel';
+export type { CancelDeps, Cancelled } from './events/cancel';
 export type { Providers } from './events/providers';
 export * from './events/watch';
 export * from './execution';
@@ -73,6 +88,7 @@ export * from './input';
 export * from './plan';
 export * from './policy';
 export * from './prewarm';
+export * from './promptCache';
 export * from './ptc';
 export * from './openai';
 export * from './transactions';

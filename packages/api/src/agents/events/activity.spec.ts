@@ -28,7 +28,11 @@ let connections: Connections;
 let log: EventLogs;
 let app: express.Express;
 
-function build(withLog = true): express.Express {
+function build(
+  withLog = true,
+  visible: (resourceIds: string[]) => Promise<ReadonlySet<string>> = async (ids) => new Set(ids),
+  size?: number,
+): express.Express {
   const handlers = createSubscriptionHandlers({
     subscriptions,
     connections,
@@ -36,6 +40,8 @@ function build(withLog = true): express.Express {
     grants: () => ({}) as unknown as RunGrantService<SubscriptionIdentity>,
     runs: createTriggerRuns(mongoose),
     ...(withLog && { log }),
+    visible,
+    ...(size != null && { bounds: async () => ({ listed: 20, activity: size }) }),
   });
   const built = express();
   built.use(express.json());
@@ -48,6 +54,8 @@ function build(withLog = true): express.Express {
   });
   const as = (handler: unknown) => handler as express.RequestHandler;
   built.get('/subscriptions/:id/activity', as(handlers.activity));
+  built.get('/activity', as(handlers.feed));
+  built.get('/setup/activity', as(handlers.tenantFeed));
   built.post('/subscriptions/:id/test', as(handlers.test));
   built.delete('/subscriptions/:id', as(handlers.remove));
   return built;
@@ -252,6 +260,116 @@ describe('GET /subscriptions/:id/activity', () => {
     const subscription = await subscribe();
     const response = await request(build(false)).get(`/subscriptions/${subscription.id}/activity`);
     expect(response.body).toEqual({ activity: [] });
+  });
+});
+
+describe('GET /activity and GET /setup/activity', () => {
+  async function seed() {
+    const mine = await subscribe();
+    const other = await subscribe({ agentId: 'agent_other' });
+    const theirs = await subscriptions.create(OTHER, {
+      connection: mine.connection,
+      agentId: 'agent_theirs',
+      events: [REVIEW],
+      target: 'new',
+      prompt: 'Read the result.',
+      actors: 'write',
+      bots: false,
+      enabled: true,
+    });
+    const at = Date.parse('2026-12-01T12:00:00.000Z');
+    await log.decide([
+      { ...draft(mine, 'evl_mine', at), outcome: 'pending', mode: 'start' },
+      { ...draft(other, 'evl_other', at + 1000), outcome: 'skipped', reason: 'bot' },
+      { ...draft(theirs, 'evl_theirs', at + 2000), user: OTHER, outcome: 'skipped', reason: 'bot' },
+    ]);
+    await log.settle([{ key: 'evl_mine', outcome: 'queued', delivery: 'dlv_mine' }]);
+    await mongoose.connection.collection('scheduleruns').insertOne({
+      kind: 'subscription',
+      subject: mine.id,
+      deliveryKey: 'dlv_mine',
+      user: new mongoose.Types.ObjectId(OWNER),
+      status: 'success',
+      scheduledFor: new Date(at),
+      firedAt: new Date(at),
+      conversationId: 'convo_mine',
+    });
+    return { mine, other, theirs };
+  }
+
+  it("lists the caller's events across their subscriptions, each naming its subscription and agent", async () => {
+    const { mine, other } = await seed();
+    const response = await request(app).get('/activity');
+    expect(response.status).toBe(200);
+    expect(response.body.activity).toEqual([
+      expect.objectContaining({ id: 'evl_other', subscription: other.id, agentId: 'agent_other' }),
+      expect.objectContaining({
+        id: 'evl_mine',
+        subscription: mine.id,
+        agentId: 'agent_root',
+        run: { status: 'success', conversationId: 'convo_mine' },
+      }),
+    ]);
+  });
+
+  it("never lists another owner's events to the caller", async () => {
+    await seed();
+    const response = await request(app).get('/activity').set('x-user', OTHER);
+    expect(response.body.activity.map((entry: { id: string }) => entry.id)).toEqual(['evl_theirs']);
+  });
+
+  it('removes revoked metadata from both personal routes before paging', async () => {
+    const { mine, other } = await seed();
+    const allowed = new Set((await connections.list()).map(({ resourceId }) => resourceId!));
+    const checked = jest.fn(async (ids: string[]) => new Set(ids.filter((id) => allowed.has(id))));
+    app = build(true, checked, 1);
+
+    const detail = `/subscriptions/${other.id}/activity`;
+    expect(
+      (await request(app).get(detail)).body.activity.map(({ id }: { id: string }) => id),
+    ).toEqual(['evl_other']);
+
+    const revoked = await connections.get(other.connection);
+    allowed.delete(revoked!.resourceId!);
+    const denied = await request(app).get(detail);
+    expect(denied.status).toBe(404);
+    expect(denied.body).toEqual({ code: 'connection_not_found' });
+
+    const personal = await request(app).get('/activity');
+    expect(personal.body.activity).toEqual([
+      expect.objectContaining({ id: 'evl_mine', subscription: mine.id }),
+    ]);
+    expect(personal.body.next).toBeUndefined();
+
+    const admin = await request(build(true, checked)).get('/setup/activity');
+    expect(admin.body.activity).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: 'evl_other' })]),
+    );
+  });
+
+  it('lists every owner for the tenant view, with each run read under its own owner', async () => {
+    await seed();
+    const response = await request(app).get('/setup/activity');
+    expect(response.status).toBe(200);
+    expect(response.body.activity.map((entry: { id: string }) => entry.id)).toEqual([
+      'evl_theirs',
+      'evl_other',
+      'evl_mine',
+    ]);
+    expect(response.body.activity[2].run).toEqual({
+      status: 'success',
+      conversationId: 'convo_mine',
+    });
+  });
+
+  it('pages across subscriptions and refuses a bad page start', async () => {
+    await seed();
+    app = build(true, undefined, 1);
+    const first = await request(app).get('/activity');
+    expect(first.body.activity).toHaveLength(1);
+    const next = await request(app).get('/activity').query({ before: first.body.next });
+    expect(next.body.activity.map((entry: { id: string }) => entry.id)).toEqual(['evl_mine']);
+    expect((await request(app).get('/activity').query({ before: 'nope' })).status).toBe(400);
   });
 });
 

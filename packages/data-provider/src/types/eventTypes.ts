@@ -16,13 +16,13 @@ export const WEBHOOK_EVENT_TYPE = 'webhook.received';
  * them, a queued delivery carries one, and the client keys its wording on them, so an entry is
  * never renamed or reused once it has shipped.
  *
- * An id is `<provider>.<event>.<action>`, in the provider's own words: for GitHub, the
- * `X-GitHub-Event` header and the payload's `action`. It therefore also names the webhook
- * event an operator has to enable on the GitHub App. For Linear, the body's `type` and `action`
- * in lower case. A webhook source has the one id above, whatever its sender calls an event.
+ * IDs generally follow `<provider>.<event>.<action>`. GitHub's `issue_comment` webhook with
+ * action `created` is split by item: `github.issue_comment.created` covers pull requests and
+ * `github.issues.commented` covers issues. A webhook source has one id, regardless of its event name.
  *
- * Linear's two agent-session events are not listed yet: they are answered through a session,
- * which nothing runs so far, so an agent cannot be subscribed to them.
+ * Linear's two agent-session events, a person mentioning or delegating to the app and a person
+ * writing into a session, are answered inside the session: the run's answer is posted back as
+ * the session's response.
  */
 export const AGENT_EVENT_TYPES = [
   'github.pull_request_review.submitted',
@@ -30,10 +30,15 @@ export const AGENT_EVENT_TYPES = [
   'github.issue_comment.created',
   'github.check_suite.completed',
   'github.pull_request.closed',
+  'github.issues.opened',
+  'github.issues.reopened',
+  'github.issues.commented',
   WEBHOOK_EVENT_TYPE,
   'linear.issue.create',
   'linear.issue.update',
   'linear.comment.create',
+  'linear.agent_session.created',
+  'linear.agent_session.prompted',
 ] as const;
 export type AgentEventType = (typeof AGENT_EVENT_TYPES)[number];
 

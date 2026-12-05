@@ -18,12 +18,17 @@ import {
   conversationIds,
   setRuntimeEvents,
   listSubscriptions,
+  postedComments,
   pendingDeliveries,
   restoreRuntimeEvents,
 } from '../events.helpers';
 import { getAccessToken, sendMessageAndWaitForCompletion } from '../helpers';
 
-/** Every delivery queued for the subscription has fired and its turn was admitted; the turn itself may still be running. */
+/**
+ * Every delivery queued for the subscription has fired and its turn was admitted; the turn itself
+ * may still be running, and the conversation it starts is stored only as it runs, so a spec that
+ * counts conversations waits for `settled` first.
+ */
 async function drained(subscriptionId: string) {
   await expect
     .poll(() => pendingDeliveries(subscriptionId), {
@@ -175,12 +180,12 @@ test.describe('agent events that start runs', () => {
       expect(answer.body).toMatchObject({ code: 'routed', enqueued: 1 });
     }
     await drained(subscription.id);
+    await settled(request, token, subscription.id, ['success']);
 
     /** One conversation, one run on record, one turn that names all three. */
     const after = await conversationIds(staged.userId);
     expect(after).toHaveLength(conversations.length + 1);
     const started = after.filter((id) => !conversations.includes(id))[0];
-    await settled(request, token, subscription.id, ['success']);
     await page.goto(`/c/${encodeURIComponent(started)}`);
     await expect(page.getByText(`3 events on ${REPO}#50`, { exact: true })).toBeAttached();
     await expect(page.getByText(EVENT_REPLY, { exact: true })).toHaveCount(1);
@@ -198,8 +203,52 @@ test.describe('agent events that start runs', () => {
     await card
       .getByRole('button', { name: 'Open the event subscription that started this turn' })
       .click();
-    const events = page.getByRole('region', { name: 'Events' });
+    const events = page.getByRole('region', { name: 'Automations', exact: true });
     await expect(events.getByTestId('event-card')).toBeFocused();
+  });
+
+  test('a grouped conversation begins with its whole first burst in one turn @scenario:event-group-first-burst-one-turn', async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(180_000);
+    await page.goto('/c/new');
+    const token = await getAccessToken(page);
+    undo.push((api) => restoreRuntimeEvents(api, token));
+    await setRuntimeEvents(request, token);
+    const staged = await stage(request, token, 'Events group burst');
+    undo.push(staged.cleanup);
+    const subscription = await subscribe(request, token, {
+      connection: staged.connection,
+      agentId: staged.agent.id,
+      window: { ms: 4000 },
+      group: { by: 'item' },
+    });
+    await allowTools(request, token, subscription.id);
+    const conversations = await conversationIds(staged.userId);
+
+    /** The review starts the pull request's conversation; the comment and the checks arrive
+     *  before the window closes and join that start instead of waiting to continue it. */
+    for (const [event, payload] of [
+      ['pull_request_review', review(52, 5201)],
+      ['pull_request_review_comment', reviewComment(52, 5202)],
+      ['check_suite', checks(52, 5203)],
+    ] as const) {
+      const answer = await deliver(request, event, payload);
+      expect(answer.status).toBe(202);
+      expect(answer.body).toMatchObject({ code: 'routed', enqueued: 1 });
+    }
+    await drained(subscription.id);
+    await settled(request, token, subscription.id, ['success']);
+
+    /** One conversation, one run, and its one turn names all three events. */
+    const after = await conversationIds(staged.userId);
+    expect(after).toHaveLength(conversations.length + 1);
+    const started = after.filter((id) => !conversations.includes(id))[0];
+    await page.goto(`/c/${encodeURIComponent(started)}`);
+    await expect(page.getByText(`3 events on ${REPO}#52`, { exact: true })).toBeAttached();
+    await expect(page.getByText(EVENT_REPLY, { exact: true })).toHaveCount(1);
+    expect(await thread(started)).toEqual({ count: 2, settled: true });
   });
 
   test("the instructions' placeholders are filled in with the event's values, and a name nothing fills is left as written @scenario:event-placeholders-filled-in", async ({
@@ -283,9 +332,59 @@ test.describe('agent events that start runs', () => {
     await settled(request, token, subscription.id, ['success']);
     expect(await conversationIds(staged.userId)).toHaveLength(before.length + 1);
     const region = await openEvents(page, staged.agent.name);
-    await expect(region.getByTestId('event-conditions')).toHaveText(
+    await expect(region.locator('[data-step="conditions"]')).toContainText(
       'Runs only when its condition holds',
     );
+  });
+
+  test("a subscription that replies posts its run's answer back on the pull request, once @scenario:event-answer-posted-back", async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(180_000);
+    await page.goto('/c/new');
+    const token = await getAccessToken(page);
+    undo.push((api) => restoreRuntimeEvents(api, token));
+    await setRuntimeEvents(request, token);
+    const staged = await stage(request, token, 'Events reply');
+    undo.push(staged.cleanup);
+    const subscription = await subscribe(request, token, {
+      connection: staged.connection,
+      agentId: staged.agent.id,
+      after: [{ kind: 'reply' }],
+    });
+    await allowTools(request, token, subscription.id);
+    const before = (await postedComments(request)).length;
+
+    const ran = await deliver(request, 'pull_request_review', review(71, 7101));
+    expect(ran.body).toMatchObject({ code: 'routed', enqueued: 1 });
+    await drained(subscription.id);
+    await settled(request, token, subscription.id, ['success']);
+
+    /** The answer the run left, on the pull request the review was about, and nowhere else. */
+    await expect
+      .poll(async () => (await postedComments(request)).slice(before), {
+        timeout: 30_000,
+        intervals: [250, 500, 1000],
+      })
+      .toEqual([{ repo: REPO, number: 71, body: EVENT_REPLY }]);
+    await expect
+      .poll(async () => (await latestRuns(request, token, subscription.id))[0]?.reply, {
+        timeout: 15_000,
+      })
+      .toEqual({ status: 'sent' });
+    const region = await openEvents(page, staged.agent.name);
+    // The card's pipeline ends with the step after the run, which is the reply.
+    await expect(region.locator('[data-step="after"]')).toContainText(
+      'Replies where the event came from',
+    );
+    await expect(region.getByTestId('event-last-reply')).toHaveText('The answer was posted back.');
+
+    /** The same review delivered again is the same run: nothing more is posted. */
+    const again = await deliver(request, 'pull_request_review', review(71, 7101));
+    expect(again.body).toMatchObject({ code: 'routed' });
+    await drained(subscription.id);
+    expect((await postedComments(request)).slice(before)).toHaveLength(1);
   });
 
   test('the subscription card shows the last run, and why an event did not start one @scenario:event-card-shows-last-run-and-refusal', async ({

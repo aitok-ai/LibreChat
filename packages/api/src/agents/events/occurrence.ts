@@ -13,11 +13,17 @@ export interface Limits {
    * can put in a queued delivery and in front of the model.
    */
   excerpt: number;
+  /** Text retained from a Linear agent session. When absent, use `excerpt`. */
+  linearSessionPrompt?: number;
   /** Most pull requests one check suite becomes events for; the rest are left out. */
   fanout: number;
 }
 
-export const LIMITS: Readonly<Limits> = { excerpt: 2000, fanout: 10 };
+export const LIMITS: Readonly<Required<Limits>> = {
+  excerpt: 2000,
+  linearSessionPrompt: 8192,
+  fanout: 10,
+};
 
 /** What each event type is called by its provider: for GitHub, the header and the action. */
 export interface Entry {
@@ -85,6 +91,16 @@ export interface Occurrence {
    * Used to recognise the deployment's own app; never shown.
    */
   author?: string;
+  /**
+   * The comment thread an event happened in, by the provider's id, where a reply goes under it
+   * rather than on the item: a review comment's own id on GitHub. Never shown.
+   */
+  thread?: string;
+  /**
+   * A person asked the agent working on the item to stop, such as with Stop in a Linear agent
+   * session. Such an event starts no run: it ends the item's running turn.
+   */
+  stop?: boolean;
   /** Unix time in milliseconds, from the payload. */
   occurredAt: number;
   /** The pull request's title, at most 256 characters. */
@@ -97,7 +113,7 @@ export interface Occurrence {
   state?: string;
   /** The page of the review, the comment or the pull request. */
   url?: string;
-  /** The review's or comment's text, at most `Limits.excerpt` characters, credentials removed. */
+  /** The event text, capped by the provider’s configured bound, with credentials removed. */
   text?: string;
   /** The commit a review, a review comment or a check suite applies to. */
   sha?: string;

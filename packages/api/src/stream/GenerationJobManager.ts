@@ -770,6 +770,13 @@ export interface TerminalJobClaim {
   readonly drainedSteers: readonly SteerQueueItem[];
 }
 
+type RunStepBuffer = {
+  createdAt: number;
+  steps: Agents.RunStep[];
+  writing?: Promise<void>;
+  pending?: Promise<void>;
+};
+
 /**
  * Runtime state for active jobs - not serializable, kept in-memory per instance.
  * Contains AbortController, ready promise, and other non-serializable state.
@@ -979,9 +986,6 @@ class GenerationJobManagerClass {
   /** Serializes token-usage read/modify/write updates per stream. */
   private tokenUsageWriteQueues = new Map<string, Promise<void>>();
 
-  /** Serializes whole-array run-step snapshots so an older save cannot overwrite completion. */
-  private runStepWriteQueues = new Map<string, Promise<void>>();
-
   /** Coalesces reconnects waiting on the same owner-side overflow flush. */
   private earlyBufferOverflowWaiters = new Map<string, Promise<SerializableJobData | null>>();
 
@@ -1155,7 +1159,6 @@ class GenerationJobManagerClass {
       this.runStepBuffers?.clear();
       this.replayEventWriteQueues.clear();
       this.tokenUsageWriteQueues.clear();
-      this.runStepWriteQueues.clear();
       this.earlyBufferOverflowWaiters.clear();
     }
 
@@ -2180,7 +2183,6 @@ class GenerationJobManagerClass {
       this.runStepBuffers?.delete(streamId);
       this.replayEventWriteQueues.delete(streamId);
       this.tokenUsageWriteQueues.delete(streamId);
-      this.runStepWriteQueues.delete(streamId);
       this.jobStore.clearContentState(streamId, predecessor.createdAt);
       try {
         // The replacement cannot be exposed, so neither generation can
@@ -3286,6 +3288,7 @@ class GenerationJobManagerClass {
         responseMessageId: jobData.responseMessageId,
         isRegenerate: jobData.isRegenerate,
         mcpRequestBody: jobData.mcpRequestBody,
+        eventProject: jobData.eventProject,
         userSubmittedPaths: jobData.userSubmittedPaths,
         userSubmittedMessageFieldPaths: jobData.userSubmittedMessageFieldPaths,
         sender: jobData.sender,
@@ -3301,6 +3304,7 @@ class GenerationJobManagerClass {
         isNewConversation: jobData.isNewConversation,
         retentionExpiresAt: jobData.retentionExpiresAt,
         messageHistoryRevision: jobData.messageHistoryRevision,
+        conversationCreatedAt: jobData.conversationCreatedAt,
         agentEventDeliveryKey: jobData.agentEventDeliveryKey,
         agentEventInvocationKey: jobData.agentEventInvocationKey,
         agentEventInvocationGenerationCreatedAt: jobData.agentEventInvocationGenerationCreatedAt,
@@ -4217,11 +4221,9 @@ class GenerationJobManagerClass {
   }
 
   private async persistRunStepEvidence(streamId: string, createdAt: number): Promise<void> {
-    const buffered = this.runStepBuffers?.get(streamId);
-    if (buffered?.createdAt === createdAt && this.jobStore.saveRunSteps != null) {
-      await this.queueJobWrite(this.runStepWriteQueues, streamId, () =>
-        this.jobStore.saveRunSteps!(streamId, [...buffered.steps], createdAt),
-      );
+    const buffer = this.runStepBuffers?.get(streamId);
+    if (buffer?.createdAt === createdAt) {
+      await this.flushRunSteps(streamId, buffer);
     }
   }
 
@@ -4809,7 +4811,6 @@ class GenerationJobManagerClass {
         }
         this.replayEventWriteQueues.delete(streamId);
         this.tokenUsageWriteQueues.delete(streamId);
-        this.runStepWriteQueues.delete(streamId);
         if (status !== 'error' && this._cleanupOnComplete) {
           this.stopSubscriberLease(runtime);
           this.runtimeState.delete(streamId);
@@ -5264,8 +5265,18 @@ class GenerationJobManagerClass {
        * tier that produced its bytes, not the one seen before the claim. */
       try {
         const refreshed = await this.jobStore.getJob(streamId);
-        if (refreshed?.createdAt === jobData.createdAt && refreshed.contextMeta != null) {
-          jobData = { ...jobData, contextMeta: refreshed.contextMeta };
+        if (refreshed?.createdAt === jobData.createdAt) {
+          if (refreshed.contextMeta != null)
+            jobData = { ...jobData, contextMeta: refreshed.contextMeta };
+          // Output can arrive after the initial read, but only after admission writes this pair.
+          if (refreshed.eventProject != null) {
+            jobData = {
+              ...jobData,
+              eventProject: refreshed.eventProject,
+              mcpRequestBody: refreshed.mcpRequestBody,
+              createdEventEmitted: refreshed.createdEventEmitted,
+            };
+          }
         }
       } catch (metadataError) {
         logger.warn(
@@ -8063,7 +8074,6 @@ class GenerationJobManagerClass {
         this.runStepBuffers?.delete(streamId);
         this.replayEventWriteQueues.delete(streamId);
         this.tokenUsageWriteQueues.delete(streamId);
-        this.runStepWriteQueues.delete(streamId);
       }
     }
 
@@ -8349,7 +8359,7 @@ class GenerationJobManagerClass {
    * Redis stores flush this buffer for cross-replica recovery; in-memory stores
    * retain it as a fallback after a paused run's live graph has been released.
    */
-  private runStepBuffers: Map<string, { createdAt: number; steps: Agents.RunStep[] }> | null = null;
+  private runStepBuffers: Map<string, RunStepBuffer> | null = null;
 
   private accumulateRunStep(
     streamId: string,
@@ -8376,15 +8386,37 @@ class GenerationJobManagerClass {
       buffer.push(runStep);
     }
 
-    // Save to Redis
-    if (this.jobStore.saveRunSteps) {
-      const snapshot = [...buffer];
-      void this.queueJobWrite(this.runStepWriteQueues, streamId, () =>
-        this.jobStore.saveRunSteps!(streamId, snapshot, expectedCreatedAt),
-      ).catch((err) => {
+    if (bufferState.pending == null && this.jobStore.saveRunSteps != null) {
+      void this.flushRunSteps(streamId, bufferState)?.catch((err) => {
         logger.error(`[GenerationJobManager] Failed to save run steps:`, getSafeErrorMetadata(err));
       });
     }
+  }
+
+  /** Redis overwrites the whole timeline. Accumulate updates in the live buffer while a
+   * write is in flight instead of retaining a snapshot for every event. A durable caller
+   * joins the pending flush, which includes its update and propagates write errors. */
+  private flushRunSteps(streamId: string, buffer: RunStepBuffer): Promise<void> | undefined {
+    const store = this.jobStore;
+    const save = store.saveRunSteps;
+    if (save == null) return;
+    if (buffer.pending != null) return buffer.pending;
+
+    const previous = buffer.writing;
+    const write: Promise<void> = (previous?.catch(() => undefined) ?? Promise.resolve()).then(
+      async () => {
+        buffer.pending = undefined;
+        if (this.jobStore !== store || this.runStepBuffers?.get(streamId) !== buffer) return;
+        buffer.writing = write;
+        try {
+          await save.call(store, streamId, [...buffer.steps], buffer.createdAt);
+        } finally {
+          buffer.writing = undefined;
+        }
+      },
+    );
+    buffer.pending = write;
+    return write;
   }
 
   /**
@@ -9695,6 +9727,12 @@ class GenerationJobManagerClass {
           ? toClientPendingAction(verifiedJob.pendingAction)
           : undefined,
       pendingSteers: pendingSteers.length > 0 ? pendingSteers : undefined,
+      // A claim can defer until enough context exists; the summary step marks its start.
+      pendingCompaction:
+        (verifiedJob.status === 'running' || verifiedJob.status === 'requires_action') &&
+        (verifiedJob.queuedCompaction === 'queued' || verifiedJob.queuedCompaction === 'claimed')
+          ? true
+          : undefined,
     } satisfies t.ResumeState;
   }
 
@@ -10180,7 +10218,6 @@ class GenerationJobManagerClass {
         this.runStepBuffers?.delete(streamId);
         this.replayEventWriteQueues.delete(streamId);
         this.tokenUsageWriteQueues.delete(streamId);
-        this.runStepWriteQueues.delete(streamId);
         this.jobStore.clearContentState(streamId, observedRuntime.createdAt);
         this.eventTransport.cleanup(streamId);
         continue;
@@ -10525,7 +10562,6 @@ class GenerationJobManagerClass {
     this.runStepBuffers?.clear();
     this.replayEventWriteQueues.clear();
     this.tokenUsageWriteQueues.clear();
-    this.runStepWriteQueues.clear();
     this.earlyBufferOverflowWaiters.clear();
 
     logger.debug('[GenerationJobManager] Destroyed');

@@ -4,6 +4,7 @@ import mongoose from 'mongoose';
 import request from 'supertest';
 import { generateKeyPairSync } from 'node:crypto';
 import { MongoMemoryServer } from 'mongodb-memory-server';
+import { ConnectionError } from 'librechat-data-provider';
 import { logger, tenantStorage, createConnections } from '@librechat/data-schemas';
 import type { RecordAuditEntryInput, Connections, IUser } from '@librechat/data-schemas';
 import type { NextFunction, Request, Response } from 'express';
@@ -184,6 +185,18 @@ beforeEach(async () => {
 });
 
 describe('starting an install', () => {
+  it('is refused where the deployment does not list the app kind', async () => {
+    const events = CONFIG.endpoints?.agents?.events ?? {};
+    const restricted: EventsConfigSource = {
+      endpoints: { agents: { events: { ...events, connections: { kinds: ['github_token'] } } } },
+    };
+    const res = await request(build({ getAppConfig: async () => restricted })).post(
+      '/connections/install',
+    );
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe(ConnectionError.kind);
+  });
+
   it("links to the app's install page with a state for this admin and tenant", async () => {
     const res = await request(build()).post('/connections/install');
     expect(res.status).toBe(200);
@@ -280,7 +293,7 @@ describe('binding an installation', () => {
       .post('/connections')
       .send({ installation: INSTALLATION, state, code: CODE });
     expect(res.status).toBe(201);
-    expect(res.body.status).toBe('suspended');
+    expect(res.body).toMatchObject({ status: 'suspended', operatorSuspended: false });
     expect((await stored())[0].status).toBe('suspended');
   });
 
@@ -495,6 +508,7 @@ describe('listing, suspending and removing', () => {
           ingress: 'https://chat.example.com/api/agents/events/in/linear',
         },
       ],
+      tokens: false,
     });
     res = await request(build()).get('/connections').set('x-tenant', STRANGER);
     expect(res.body.connections).toEqual([

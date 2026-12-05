@@ -6,8 +6,13 @@ import {
   webhookSecretSchema,
   connectionNameSchema,
 } from 'librechat-data-provider';
-import type { Connection, ConnectionStatus } from 'librechat-data-provider';
-import type { ConnectionRecord, SealedSecret, StoredCredentials } from '~/models/connection';
+import type { ConnectionStatus, ConnectionHook, Connection } from 'librechat-data-provider';
+import type {
+  StoredCredentials,
+  ConnectionRecord,
+  SealedSecret,
+  StoredHook,
+} from '~/models/connection';
 import { getTenantId, runAsSystem, SYSTEM_TENANT_ID } from '~/config/tenantContext';
 import { tenantPartitionFilter } from '~/models/plugins/tenantIsolation';
 import { createAgentEventConnectionModel } from '~/models/connection';
@@ -26,6 +31,7 @@ const DUPLICATE_KEY = 11000;
 export type ConnectionBinding = Pick<Connection, 'installation' | 'account' | 'createdBy'> & {
   provider: Exclude<Connection['provider'], 'webhook'>;
   credentials?: HeldCredentials;
+  providerState?: { status: ConnectionStatus; at: Date };
 };
 
 /** A webhook source to add: its display name, its first secret, and the user adding it. */
@@ -64,9 +70,36 @@ export interface Held {
   secrets: string[];
 }
 
+/**
+ * A GitHub account's own token to add as a connection: the account it belongs to as GitHub
+ * names it, the token, the secret its webhooks are signed with, and the user adding it.
+ */
+export interface TokenDraft {
+  account: { id: string; name: string };
+  /** Stored encrypted, never read back but by the trusted caller that asks GitHub with it. */
+  token: string;
+  /** The secret every webhook the connection's subscriptions need is signed with. */
+  secret: string;
+  name?: string;
+  createdBy: string;
+}
+
+/** A token connection with its token in the clear and its webhooks. For trusted callers only. */
+export interface HeldToken {
+  connection: Connection;
+  token: string;
+  /** The secret its webhooks are signed with, which a webhook is made or changed to carry. */
+  secret: string;
+  hooks: StoredHook[];
+  /** The wanted revision when this was read, which a pass marks applied once it is done. */
+  revision: number;
+  /** When a removal last deleted the webhooks it knew of; see the tombstone in `remove`. */
+  removedAt?: Date;
+}
+
 /** `taken`: the install is already bound somewhere the caller cannot see. */
 export type ConnectionBound =
-  | { ok: true; value: Connection }
+  | { ok: true; value: ConnectionView }
   | { ok: false; error: { code: 'taken' } };
 
 /** An install's state as the provider reports it: held, released, or gone. */
@@ -127,9 +160,9 @@ export type Connections = {
    */
   bind: (binding: ConnectionBinding) => Promise<ConnectionBound>;
   /** One of the caller's connections, or `null` when it has none by that id. */
-  get: (id: string) => Promise<Connection | null>;
+  get: (id: string) => Promise<ConnectionView | null>;
   /** The caller's connections, newest first. */
-  list: () => Promise<Connection[]>;
+  list: () => Promise<ConnectionView[]>;
   /**
    * Every tenant's connections never given an owner yet, with who made each: those bound
    * before connections were shared credentials, or by a replica on an earlier release. It
@@ -138,7 +171,45 @@ export type Connections = {
    */
   unowned: (
     resourceIds?: string[],
-  ) => Promise<Array<{ resourceId: string; createdBy: string; tenantId?: string }>>;
+  ) => Promise<
+    Array<{ resourceId: string; createdBy: string; tenantId?: string; kind?: Connection['kind'] }>
+  >;
+  /**
+   * Adds a GitHub account's own token to the caller's side as a connection of kind
+   * `github_token`. Like a source, it stands in both of an install's places itself and is
+   * addressed by its own id; its token and its webhooks' secret are stored encrypted.
+   */
+  token: (draft: TokenDraft) => Promise<Connection>;
+  /**
+   * The token connection an id names, with its token and webhooks, whichever tenant holds it;
+   * `null` when no token connection has that id. For the trusted callers that ask GitHub with it.
+   */
+  held: (id: string) => Promise<HeldToken | null>;
+  /**
+   * Saves a token connection's webhooks as a reconcile left them, and marks `revision` applied
+   * when it is still the wanted one: `false` when another change was asked for meanwhile, which
+   * the next pass then applies.
+   */
+  settle: (id: string, hooks: StoredHook[], revision: number) => Promise<boolean>;
+  /** Asks for a token connection's webhooks to be brought in line again: its wanted revision + 1. */
+  bump: (id: string) => Promise<boolean>;
+  /**
+   * Marks one of the caller's token connections for removal: it takes no deliveries from now on,
+   * and the reconcile job deletes its webhooks and then the connection. `null` when it has none.
+   */
+  withdraw: (id: string) => Promise<Connection | null>;
+  /**
+   * Every tenant's token connections whose webhooks are behind what is wanted, or which are being
+   * removed, the ones reconciled longest ago first, at most `limit`.
+   */
+  pending: (limit: number, refreshMs?: number, graceMs?: number) => Promise<string[]>;
+  /**
+   * Marks a withdrawn token connection's webhooks as deleted for now, keeping it as a tombstone:
+   * it is taken again only after `graceMs` (see `pending`), for a sweep by address.
+   */
+  tombstone: (id: string) => Promise<void>;
+  /** The webhooks of the caller's token connections among `ids`, by connection id. */
+  hooks: (ids: string[]) => Promise<Map<string, ConnectionHook[]>>;
   /**
    * Claims a connection's adoption: true for the one caller that marks it, false when it was
    * marked already. Only the claimant writes its first grants, so a slower replica can never
@@ -158,7 +229,7 @@ export type Connections = {
    */
   resolve: (ref: ConnectionRef) => Promise<Connection | null>;
   /** Records an operator holding or restoring an install. `null` when there is none by that id. */
-  mark: (id: string, status: ConnectionStatus) => Promise<Connection | null>;
+  mark: (id: string, status: ConnectionStatus) => Promise<ConnectionView | null>;
   /** Unbinds an install. Its record is deleted; `false` when there was none by that id. */
   remove: (id: string) => Promise<boolean>;
   /**
@@ -270,7 +341,10 @@ function opened(stored: StoredCredentials): HeldCredentials {
   };
 }
 
-function view(row: ConnectionRecord): Connection {
+/** A connection may report the operator hold separately when the provider is paused. */
+export type ConnectionView = Connection & { operatorSuspended?: boolean };
+
+function view(row: ConnectionRecord): ConnectionView {
   return {
     id: row.id,
     ...(row.tenantId != null && { tenantId: row.tenantId }),
@@ -278,13 +352,28 @@ function view(row: ConnectionRecord): Connection {
     installation: row.installation,
     account: { id: row.account.id, name: row.account.name },
     ...(row.name != null && { name: row.name }),
-    status: row.status,
+    status: row.operatorSuspended || row.providerStatus === 'suspended' ? 'suspended' : row.status,
+    ...(row.providerStatus === 'suspended' && {
+      operatorSuspended: row.operatorSuspended === true,
+    }),
     createdBy: row.createdBy,
     resourceId: String((row as ConnectionRecord & { _id: unknown })._id),
+    ...(row.kind != null && { kind: row.kind }),
+    ...(row.removing === true && { removing: true }),
   };
 }
 
-const found = (row: ConnectionRecord | null): Connection | null => (row == null ? null : view(row));
+/** A stored webhook as a list shows it: never its id at GitHub, and never a secret. */
+const shown = (hook: StoredHook): ConnectionHook => ({
+  target: hook.target,
+  events: [...(hook.events ?? [])],
+  status: hook.status,
+  ...(hook.error != null && { error: hook.error }),
+  ...(hook.need != null && { need: hook.need }),
+});
+
+const found = (row: ConnectionRecord | null): ConnectionView | null =>
+  row == null ? null : view(row);
 
 /** How long a replica's claim on adopting a connection holds before another may take it. */
 const ADOPTION_LEASE_MS = 5 * 60 * 1000;
@@ -313,7 +402,11 @@ export function createConnections(mongoose: typeof import('mongoose')): Connecti
         ...held,
         account,
         id: `conn_${randomUUID()}`,
-        status: 'active',
+        status: binding.providerState?.status ?? 'active',
+        ...(binding.providerState != null && {
+          providerStatus: binding.providerState.status,
+          stateAt: binding.providerState.at,
+        }),
         createdBy: binding.createdBy,
       });
       return { ok: true, value: view(doc.toObject()) };
@@ -327,14 +420,26 @@ export function createConnections(mongoose: typeof import('mongoose')): Connecti
       { $set: { account, ...held } },
       { new: true, runValidators: true },
     ).lean<ConnectionRecord>();
-    return row == null ? { ok: false, error: { code: 'taken' } } : { ok: true, value: view(row) };
+    if (row == null) {
+      return { ok: false, error: { code: 'taken' } };
+    }
+    if (binding.providerState != null) {
+      const { status, at } = binding.providerState;
+      await record(row.id, status, at);
+      const current = await get(row.id);
+      if (current == null) {
+        return { ok: false, error: { code: 'taken' } };
+      }
+      return { ok: true, value: current };
+    }
+    return { ok: true, value: view(row) };
   }
 
-  async function get(id: string): Promise<Connection | null> {
+  async function get(id: string): Promise<ConnectionView | null> {
     return found(await Model.findOne({ id, ...mine() }).lean<ConnectionRecord>());
   }
 
-  async function list(): Promise<Connection[]> {
+  async function list(): Promise<ConnectionView[]> {
     const rows = await Model.find(mine()).sort({ createdAt: -1 }).lean<ConnectionRecord[]>();
     return rows.map(view);
   }
@@ -348,13 +453,19 @@ export function createConnections(mongoose: typeof import('mongoose')): Connecti
         ...unclaimed(),
         ...(resourceIds && { _id: { $in: resourceIds } }),
       };
-      const rows = await Model.find(filter, { _id: 1, createdBy: 1, tenantId: 1 }).lean<
-        Array<{ _id: unknown; createdBy: string; tenantId?: string | null }>
+      const rows = await Model.find(filter, { _id: 1, createdBy: 1, tenantId: 1, kind: 1 }).lean<
+        Array<{
+          _id: unknown;
+          createdBy: string;
+          tenantId?: string | null;
+          kind?: Connection['kind'];
+        }>
       >();
       return rows.map((row) => ({
         resourceId: String(row._id),
         createdBy: row.createdBy,
         ...(row.tenantId != null && { tenantId: row.tenantId }),
+        ...(row.kind != null && { kind: row.kind }),
       }));
     });
   }
@@ -428,14 +539,35 @@ export function createConnections(mongoose: typeof import('mongoose')): Connecti
     return runAsSystem(async () => found(await Model.findOne(filter).lean<ConnectionRecord>()));
   }
 
-  async function mark(id: string, status: ConnectionStatus): Promise<Connection | null> {
-    return found(
-      await Model.findOneAndUpdate(
-        { id, ...mine() },
-        { $set: { status } },
-        { new: true, runValidators: true },
-      ).lean<ConnectionRecord>(),
-    );
+  async function mark(id: string, status: ConnectionStatus): Promise<ConnectionView | null> {
+    const filter = { id, ...mine() };
+    if (status !== 'active') {
+      return found(
+        await Model.findOneAndUpdate(
+          filter,
+          { $set: { status, operatorSuspended: status === 'suspended' } },
+          { new: true, runValidators: true },
+        ).lean<ConnectionRecord>(),
+      );
+    }
+    // Match the provider state in the write, so a concurrent provider pause cannot be lost.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      for (const providerStatus of ['suspended', 'active'] as const) {
+        const row = await Model.findOneAndUpdate(
+          {
+            ...filter,
+            providerStatus: providerStatus === 'active' ? { $ne: 'suspended' } : 'suspended',
+          },
+          { $set: { status: providerStatus, operatorSuspended: false } },
+          { new: true, runValidators: true },
+        ).lean<ConnectionRecord>();
+        if (row != null) return view(row);
+      }
+    }
+    if (await Model.exists(filter)) {
+      throw new Error('Connection provider state changed concurrently');
+    }
+    return null;
   }
 
   async function remove(id: string): Promise<boolean> {
@@ -448,22 +580,47 @@ export function createConnections(mongoose: typeof import('mongoose')): Connecti
     const older = {
       $and: [{ id }, mine(), { $or: [{ stateAt: { $exists: false } }, { stateAt: { $lt: at } }] }],
     };
+    // Older rows did not distinguish provider and operator suspensions. Preserve any
+    // ambiguous hold until an operator explicitly resumes it.
+    const hold = {
+      $or: [
+        { operatorSuspended: true },
+        {
+          operatorSuspended: { $exists: false },
+          providerStatus: { $exists: false },
+          status: 'suspended',
+        },
+      ],
+    };
+    const provider = { providerStatus: state, stateAt: at };
     const applied =
       state === 'removed'
         ? (await Model.deleteOne(older)).deletedCount === 1
-        : (await Model.findOneAndUpdate(
-            older,
-            { $set: { status: state, stateAt: at } },
-            { new: true, runValidators: true },
-          ).lean<ConnectionRecord>()) != null;
+        : (
+            await Model.updateOne(
+              { $and: [older, { $nor: [hold] }] },
+              { $set: { ...provider, status: state } },
+              { runValidators: true },
+            )
+          ).matchedCount === 1 ||
+          (
+            await Model.updateOne(
+              { $and: [older, hold] },
+              { $set: { ...provider, status: 'suspended', operatorSuspended: true } },
+              { runValidators: true },
+            )
+          ).matchedCount === 1;
     if (applied) {
       return { ok: true };
     }
     // Refused: read what is recorded, which only a refusal needs.
-    const row = await Model.findOne({ id, ...mine() }, { status: 1 }).lean<ConnectionRecord>();
+    const row = await Model.findOne(
+      { id, ...mine() },
+      { status: 1, providerStatus: 1 },
+    ).lean<ConnectionRecord>();
     return row == null
       ? { ok: false, error: { code: 'missing' } }
-      : { ok: false, error: { code: 'newer', status: row.status } };
+      : { ok: false, error: { code: 'newer', status: row.providerStatus ?? row.status } };
   }
 
   /** A secret as stored. One that is not a `whsec_` secret is the caller's error. */
@@ -576,8 +733,11 @@ export function createConnections(mongoose: typeof import('mongoose')): Connecti
   }
 
   async function secrets(id: string): Promise<Held | null> {
+    // A webhook source, or a token connection, whose webhooks are signed with its own secret.
     const row = await runAsSystem(async () =>
-      Model.findOne({ id, provider: 'webhook' }).select('+secrets').lean<ConnectionRecord>(),
+      Model.findOne({ id, $or: [{ provider: 'webhook' }, { kind: 'github_token' }] })
+        .select('+secrets')
+        .lean<ConnectionRecord>(),
     );
     if (row == null) {
       return null;
@@ -586,6 +746,142 @@ export function createConnections(mongoose: typeof import('mongoose')): Connecti
       connection: view(row),
       secrets: (row.secrets ?? []).map((sealed) => decryptV3(sealed.value)),
     };
+  }
+
+  async function token(draft: TokenDraft): Promise<Connection> {
+    if (getTenantId() === SYSTEM_TENANT_ID) {
+      throw new Error('Adding a token connection requires a tenant scope');
+    }
+    const name = draft.name == null ? undefined : connectionNameSchema.parse(draft.name);
+    if (draft.secret.length < 16 || draft.token.length === 0) {
+      throw new Error('A token connection needs its token and a secret of at least 16 characters');
+    }
+    const id = `conn_${randomUUID()}`;
+    await indexed();
+    const doc = await Model.create({
+      id,
+      provider: 'github',
+      kind: 'github_token',
+      installation: id,
+      account: { id: draft.account.id, name: draft.account.name },
+      ...(name != null && { name }),
+      status: 'active',
+      createdBy: draft.createdBy,
+      // GitHub signs with any secret string, not a `whsec_` one; it is sealed all the same.
+      secrets: [{ value: encryptV3(draft.secret), createdAt: new Date() }],
+      token: encryptV3(draft.token),
+    });
+    return view(doc.toObject());
+  }
+
+  async function held(id: string): Promise<HeldToken | null> {
+    const row = await runAsSystem(async () =>
+      Model.findOne({ id, kind: 'github_token' })
+        .select('+token +secrets')
+        .lean<ConnectionRecord>(),
+    );
+    const latest = row?.secrets?.[row.secrets.length - 1];
+    if (row?.token == null || latest == null) {
+      return null;
+    }
+    return {
+      connection: view(row),
+      token: decryptV3(row.token),
+      secret: decryptV3(latest.value),
+      hooks: row.hooks ?? [],
+      revision: row.desired ?? 0,
+      ...(row.removedAt != null && { removedAt: row.removedAt }),
+    };
+  }
+
+  async function settle(id: string, hooks: StoredHook[], revision: number): Promise<boolean> {
+    return runAsSystem(async () => {
+      // The webhooks as GitHub now holds them are kept whatever happened meanwhile; only the
+      // revision they were brought in line with advances by compare-and-set.
+      await Model.updateOne(
+        { id, kind: 'github_token' },
+        { $set: { hooks, hooksAt: new Date() } },
+        { runValidators: true },
+      );
+      const { modifiedCount } = await Model.updateOne(
+        { id, kind: 'github_token', desired: revision },
+        { $set: { applied: revision } },
+      );
+      return modifiedCount === 1;
+    });
+  }
+
+  async function bump(id: string): Promise<boolean> {
+    const { matchedCount } = await runAsSystem(async () =>
+      Model.updateOne({ id, kind: 'github_token' }, { $inc: { desired: 1 } }),
+    );
+    return matchedCount === 1;
+  }
+
+  async function withdraw(id: string): Promise<Connection | null> {
+    const row = await Model.findOneAndUpdate(
+      { id, kind: 'github_token', ...mine() },
+      // Suspended in the same write: a delivery queued or a run paused before it cannot start
+      // through it, whatever is left to clean up at GitHub.
+      { $set: { removing: true, status: 'suspended' }, $inc: { desired: 1 } },
+      { new: true },
+    ).lean<ConnectionRecord>();
+    return found(row);
+  }
+
+  async function tombstone(id: string): Promise<void> {
+    await runAsSystem(async () =>
+      Model.updateOne(
+        { id, kind: 'github_token', removing: true },
+        { $set: { removedAt: new Date(), hooksAt: new Date() } },
+      ),
+    );
+  }
+
+  async function pending(limit: number, refreshMs?: number, graceMs = 0): Promise<string[]> {
+    if (limit < 1) return [];
+    const stale = refreshMs == null ? [] : [{ hooksAt: { $lt: new Date(Date.now() - refreshMs) } }];
+    const rows = await runAsSystem(async () =>
+      Model.find(
+        {
+          kind: 'github_token',
+          // A suspended one waits until it is resumed, unless it is being removed.
+          $or: [
+            // A tombstone waits out its grace before it is swept again.
+            {
+              removing: true,
+              $or: [
+                { removedAt: { $exists: false } },
+                { removedAt: { $lt: new Date(Date.now() - graceMs) } },
+              ],
+            },
+            {
+              status: 'active',
+              $or: [
+                { $expr: { $gt: [{ $ifNull: ['$desired', 0] }, { $ifNull: ['$applied', 0] }] } },
+                ...stale,
+              ],
+            },
+          ],
+        },
+        { id: 1 },
+      )
+        .sort({ hooksAt: 1 })
+        .limit(limit)
+        .lean<Array<{ id: string }>>(),
+    );
+    return rows.map((row) => row.id);
+  }
+
+  async function hooks(ids: string[]): Promise<Map<string, ConnectionHook[]>> {
+    const held = new Map<string, ConnectionHook[]>();
+    if (ids.length === 0) return held;
+    const rows = await Model.find(
+      { id: { $in: ids }, kind: 'github_token', ...mine() },
+      { id: 1, hooks: 1 },
+    ).lean<Array<Pick<ConnectionRecord, 'id' | 'hooks'>>>();
+    for (const row of rows) held.set(row.id, (row.hooks ?? []).map(shown));
+    return held;
   }
 
   async function grant(id: string, credentials: HeldCredentials): Promise<boolean> {
@@ -726,6 +1022,14 @@ export function createConnections(mongoose: typeof import('mongoose')): Connecti
     rotate,
     retire,
     secrets,
+    token,
+    held,
+    settle,
+    bump,
+    withdraw,
+    pending,
+    tombstone,
+    hooks,
     grant,
     credentials,
     renew,

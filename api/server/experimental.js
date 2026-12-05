@@ -71,6 +71,8 @@ const {
   keyvRedisClient,
   ioredisClient,
   createProductTrackingMiddleware,
+  getAgentCheckpointer,
+  parseTrustedProxyHops,
 } = require('@librechat/api');
 const { connectDb, indexSync } = require('~/db');
 const initializeOAuthReconnectManager = require('./services/initializeOAuthReconnectManager');
@@ -110,6 +112,7 @@ const {
   markRoleMigration,
   seedDatabase,
   initializeFavorites,
+  startPlaygroundRecovery,
   closeFavorites,
   recordAuditEntry,
   sweepOrphanedPreviews,
@@ -135,7 +138,7 @@ const { PORT, HOST, ALLOW_SOCIAL_LOGIN, DISABLE_COMPRESSION, TRUST_PROXY } = pro
 /** Allow PORT=0 to be used for automatic free port assignment */
 const port = isNaN(Number(PORT)) ? 3080 : Number(PORT);
 const host = HOST || 'localhost';
-const trusted_proxy = Number(TRUST_PROXY) || 1;
+const trustedProxy = parseTrustedProxyHops(TRUST_PROXY);
 
 /** Number of worker processes to spawn (simulating multiple pods) */
 const workers = Number(process.env.CLUSTER_WORKERS) || 4;
@@ -498,7 +501,7 @@ if (cluster.isMaster) {
     });
 
     app.disable('x-powered-by');
-    app.set('trust proxy', trusted_proxy);
+    app.set('trust proxy', trustedProxy);
 
     /* Registered ahead of every route so health checks carry the headers too. */
     const securityHeaders = createSecurityHeaders();
@@ -534,6 +537,13 @@ if (cluster.isMaster) {
     await initializeFavorites(await loadCustomConfig(false, { storageSelection: true }));
     registerShutdownTask('favorites persistence', closeFavorites, { priority: -100 });
     const appConfig = await getAppConfig({ baseOnly: true });
+    registerShutdownTask(
+      'playground history recovery',
+      startPlaygroundRecovery(
+        appConfig?.config?.messages?.playgroundRepairBatchSize,
+        appConfig?.interfaceConfig?.playground,
+      ),
+    );
     /** One ceiling for every idle recovery loop below; each keeps its own default while it is unset. */
     const idleCeilingMs = appConfig?.endpoints?.agents?.eventDriven?.idlePolling?.maxIntervalMs;
     startCodeEnvironmentLifecycleReconciler({ mongoose, idleCeilingMs });
@@ -805,8 +815,11 @@ if (cluster.isMaster) {
           deadLetterRetentionDays:
             appConfig?.endpoints?.agents?.eventDriven?.deadLetterRetentionDays,
           idlePolling: appConfig?.endpoints?.agents?.eventDriven?.idlePolling,
+          queuedTurnUnconfirmedAfterMinutes:
+            appConfig?.endpoints?.agents?.eventDriven?.queuedTurnUnconfirmedAfterMinutes,
           idleCeilingMs,
         });
+        await getAgentCheckpointer(appConfig?.endpoints?.agents?.checkpointer);
         await initializeChannelFeedback();
         registerShutdownTask('channel feedback export', stopChannelFeedback, { priority: 100 });
         registerShutdownTask('channel authority cleanup', stopChannelCleanup, { priority: 100 });

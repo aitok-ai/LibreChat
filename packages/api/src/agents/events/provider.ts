@@ -1,12 +1,22 @@
 import type {
   SubscriptionGroupBy,
   AgentEventProvider,
+  ConnectionHookError,
+  ConnectionHookNeed,
   ConnectionInstall,
   AgentEventType,
   TAgentsEndpoint,
+  Subscription,
   Connection,
 } from 'librechat-data-provider';
-import type { HeldCredentials, InstallState, Connections, Held } from '@librechat/data-schemas';
+import type {
+  HeldCredentials,
+  InstallState,
+  Connections,
+  StoredHook,
+  HeldToken,
+  Held,
+} from '@librechat/data-schemas';
 import type { Entry, Limits, Occurrence, Outcome } from './occurrence';
 import type { PullRequestFetch } from '~/pulls/shared';
 
@@ -119,6 +129,14 @@ export type Outage = 'key' | 'network' | 'timeout' | 'upstream';
  * it, so a caller tells an outage from a defect without knowing the provider. Its message is
  * the provider's to choose and carries no token, key, address or reply.
  */
+/** Ends a reconcile pass whose guard said it may no longer change anything at the provider. */
+export class ReconcileStopped extends Error {
+  constructor() {
+    super('The reconcile pass may no longer make changes');
+    this.name = 'ReconcileStopped';
+  }
+}
+
 export class ProviderError extends Error {
   constructor(
     message: string,
@@ -330,6 +348,134 @@ export interface Renewal {
   failed: number;
 }
 
+/**
+ * Where a run's answer is posted back: the item its event was about, by the provider's own
+ * stored key (`itemKey`), and the comment thread under it when the event was in one.
+ */
+export interface ReplyTarget {
+  item: string;
+  thread?: string;
+}
+
+/**
+ * Why a reply was not posted. `forbidden`: the install may not write there, such as a GitHub
+ * App without write access to issues and pull requests. `missing`: the item is gone or the
+ * install no longer holds it. `limited`: the provider asked to wait. `credential`: the install
+ * holds no token that works. `invalid`: the target does not read as the provider's.
+ * `unavailable`: the provider could not be asked.
+ */
+export type ReplyFailure =
+  | 'forbidden'
+  | 'missing'
+  | 'limited'
+  | 'credential'
+  | 'invalid'
+  | 'unavailable';
+
+export type ReplyResult = { ok: true } | { ok: false; code: ReplyFailure };
+
+/**
+ * Posting what a run said back where its event came from, in the install's name. A provider
+ * that lets the caller name what it creates is handed `key`, the run's own stable id, so a
+ * post repeated after a lost answer names the same thing; one that does not is posted at most
+ * once by the caller's claim. Never throws: an outage is `unavailable`.
+ */
+export interface Replying {
+  /**
+   * Posts `body`. `kind` is `answer` for what a run that succeeded said, `error` for the word
+   * that it did not, which only a target that waits on an answer is sent (see `awaits`).
+   */
+  post(
+    installation: string,
+    target: ReplyTarget,
+    body: string,
+    key: string,
+    kind: 'answer' | 'error',
+  ): Promise<ReplyResult>;
+  /**
+   * Whether the item waits on an answer whatever its subscription chose, such as a Linear
+   * agent session, which shows as unanswered until the agent responds. Absent, none does.
+   */
+  awaits?(target: ReplyTarget): boolean;
+  /**
+   * Shows the item that an agent took the event up, for one that expects a sign within
+   * seconds of being raised, such as a new Linear agent session. Called once the event was
+   * queued for a run; `key` is the delivery's own id. Never throws.
+   */
+  acknowledge?(installation: string, occurrence: Occurrence, key: string): Promise<void>;
+}
+
+/**
+ * Where connections that are someone's own token keep it, and what their webhooks must deliver.
+ * Every read here is for a trusted caller and in system scope.
+ */
+export interface TokenStore {
+  /** A token connection with its token, secret, webhooks and wanted revision; `null` when gone. */
+  held(id: string): Promise<HeldToken | null>;
+  /**
+   * Saves a token connection's webhooks as a pass left them, and marks `revision` applied when it
+   * is still the one wanted: `false` when a change arrived meanwhile, for the next pass.
+   */
+  settle(id: string, hooks: StoredHook[], revision: number): Promise<boolean>;
+  /** Token connections behind what is wanted, or being removed, at most `limit`. */
+  pending(limit: number, refreshMs?: number, graceMs?: number): Promise<string[]>;
+  /** Keeps a withdrawn connection as a tombstone after its known webhooks are deleted. */
+  tombstone(id: string): Promise<void>;
+  /** What the enabled subscriptions on a connection listen for, where, and whether they watch. */
+  wanted(
+    connection: Connection,
+  ): Promise<Array<Pick<Subscription, 'events' | 'filters' | 'watch'>>>;
+  /**
+   * The labels of the watches on a connection that have not ended, such as `owner/repo#123`:
+   * their repositories keep their webhooks whatever the filters say now.
+   */
+  watched(connection: Connection): Promise<string[]>;
+  /** Where a token connection's webhooks post: its own address at the receiver. */
+  ingress(id: string): string;
+  /** Removes a connection whose webhooks are gone, with its access entries. */
+  finish(connection: Connection): Promise<void>;
+}
+
+/** How a token connection's check ended: see `TokenHooks.check`. */
+export type HookCheck =
+  | 'ok'
+  | 'gone'
+  | 'unavailable'
+  | {
+      code: Exclude<ConnectionHookError, 'unavailable'>;
+      target: string;
+      need?: ConnectionHookNeed;
+    };
+
+/**
+ * What a provider whose connections can be someone's own token offers for them: who a token
+ * belongs to, whether it may manage the webhooks a subscription needs, and bringing one
+ * connection's webhooks in line with its subscriptions now.
+ */
+export interface TokenHooks {
+  /** The account a token belongs to; a refusal when the provider does not accept it. */
+  account(token: string): Promise<Reply<{ id: string; name: string }>>;
+  /**
+   * Where a subscription's filters need webhooks, as `check` takes them: none when they name
+   * nothing a webhook can be made on.
+   */
+  targets(filters: Subscription['filters'] | undefined): string[];
+  /**
+   * Whether the connection's token may manage the webhooks of every target, a repository as
+   * `owner/name` or an organization as `owner`: `ok`; `gone` when no such token connection is
+   * held; `unavailable` when the provider could not be asked; or the first target refused, with
+   * what the token lacks there where the provider said.
+   */
+  check(connection: string, targets: readonly string[]): Promise<HookCheck>;
+  /**
+   * Brings one connection's webhooks in line with what is wanted now, or removes a connection
+   * being removed. For the leader's reconcile job only, one connection at a time. `guard` is
+   * asked before each change at the provider; once it answers `false` (leadership lost, or the
+   * job stopping) the pass ends there with `ReconcileStopped`, recording nothing.
+   */
+  reconcile(connection: string, guard?: () => Promise<boolean>): Promise<boolean>;
+}
+
 /** What a provider's own client is built with. */
 export interface SourceDeps {
   /** The deployment's HTTP client, so proxying and instrumentation are the caller's choice. */
@@ -350,6 +496,11 @@ export interface SourceDeps {
    * deliveries: absent, such a provider admits nothing.
    */
   secrets?: (id: string) => Promise<Held | null>;
+  /**
+   * Where connections that are someone's own token keep it. Absent, such connections admit and
+   * read deliveries but nothing is asked in their name and their webhooks are not kept.
+   */
+  tokens?: TokenStore;
 }
 
 /**
@@ -386,13 +537,15 @@ export interface Source {
   /**
    * Whether an event is the deployment's own app acting in the install, such as an agent's
    * reply coming back as a comment. Such an event wakes no agent, or an agent would answer
-   * itself without end. Absent, no event is.
+   * itself without end. Absent, no event is. Throws a `ProviderError` when the provider cannot
+   * tell, so the delivery fails and is delivered again rather than risk a reply to itself.
    */
   own?(installation: string, occurrence: Occurrence): Promise<boolean>;
   /**
-   * Renews the tokens of the installs whose access lapses before `before`, at most `limit`.
-   * Called by one replica at a time, so a refresh token is spent once. A refusal or an outage
-   * counts as `failed` and is not thrown.
+   * Renews the tokens of the installs whose access lapses before `before`, at most `limit`, and
+   * keeps up what else a connection holds at the provider, such as the webhooks a token
+   * connection's subscriptions need. Called by one replica at a time, so a refresh token is
+   * spent once. A refusal or an outage counts as `failed` and is not thrown.
    */
   renew?(renewing: Renewing): Promise<Renewal>;
   /**
@@ -403,6 +556,13 @@ export interface Source {
   due?(): Promise<Date | null>;
   /** Absent while a connection cannot be made, such as before the app's OAuth client is set. */
   setup?: Setup;
+  /** Absent for a provider with nowhere to post an answer, or before it can ask in an install's name. */
+  reply?: Replying;
+  /**
+   * Connections that are someone's own token, where the provider has them and the source was
+   * opened with where they are kept.
+   */
+  tokens?: TokenHooks;
 }
 
 /**
@@ -419,6 +579,12 @@ export interface Provider<S = unknown> {
   title: string;
   /** The status an accepted delivery is answered with, where the provider wants one; else 202. */
   accepted?: number;
+  /**
+   * Whether a provider with installs also takes deliveries at one connection's own address, as
+   * GitHub does for a token connection's webhooks. Its source's `admit` decides what an address
+   * names; without this, an addressed delivery to a provider with installs names nothing.
+   */
+  addressed?: boolean;
   /** The provider's events an agent can be subscribed to, by stored id. */
   entries: Readonly<Partial<Record<AgentEventType, Entry>>>;
   /** Its events that report on no one's action, so no actor rule applies to them. */
@@ -442,6 +608,8 @@ export interface Provider<S = unknown> {
    * never asked of it; see `groupOf`. A later `custom` grouping derives its key here as well.
    */
   group?(occurrence: Occurrence, by: SubscriptionGroupBy): Group | null;
+  /** Fixed model-facing description of a reply destination, absent for an invalid target. */
+  replyDestination?(target: ReplyTarget): string | undefined;
   /**
    * How the provider's installs are named. Absent for a provider with none, whose connection
    * is found by the delivery's address.

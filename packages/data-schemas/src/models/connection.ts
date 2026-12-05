@@ -1,11 +1,19 @@
 import { Schema } from 'mongoose';
 import {
+  connectionKinds,
   connectionStatuses,
+  connectionHookNeeds,
   connectionProviders,
   WEBHOOK_SECRETS_MAX,
   CONNECTION_NAME_MAX_LENGTH,
 } from 'librechat-data-provider';
-import type { Connection } from 'librechat-data-provider';
+import type {
+  ConnectionHookStatus,
+  ConnectionHookError,
+  ConnectionHookNeed,
+  ConnectionStatus,
+  Connection,
+} from 'librechat-data-provider';
 import type { Model } from 'mongoose';
 import { applyTenantIsolation } from './plugins/tenantIsolation';
 
@@ -28,6 +36,8 @@ export interface SealedSecret {
  */
 export type ConnectionRecord = Connection & {
   stateAt?: Date;
+  providerStatus?: ConnectionStatus;
+  operatorSuspended?: boolean;
   secrets?: SealedSecret[];
   /**
    * A webhook source's numbered place among its tenant's sources. A unique index refuses a
@@ -43,7 +53,46 @@ export type ConnectionRecord = Connection & {
   /** When a replica claimed its adoption; a claim older than the lease is taken over. */
   adoptingAt?: Date;
   credentials?: StoredCredentials;
+  /** A token connection's token, encrypted. Never selected unless asked for, never returned. */
+  token?: string;
+  /** A token connection's webhooks, as its last reconcile left them. */
+  hooks?: StoredHook[];
+  /** When a token connection's webhooks were last reconciled; the oldest go first. */
+  hooksAt?: Date;
+  /**
+   * A token connection's wanted revision: every change to what its webhooks must be (a
+   * subscription saved or removed, the connection to be removed) adds one. The reconcile job
+   * works until `applied` reaches it.
+   */
+  desired?: number;
+  /** The revision the reconcile job last brought the webhooks in line with. */
+  applied?: number;
+  /** A token connection being removed; see `Connection.removing`. */
+  removing?: boolean;
+  /**
+   * When a removal last deleted the webhooks it knew of. The record is kept as a tombstone until a
+   * sweep after a grace period finds none left by address, so a webhook a pass still in flight
+   * made meanwhile is found and deleted too.
+   */
+  removedAt?: Date;
 };
+
+/**
+ * One of a token connection's webhooks as stored: where it is (`owner/name`, or an
+ * organization's login), GitHub's id for it once made, the address it posts to, the events it
+ * delivers, and how it stands. The address is kept so a webhook whose id was never learned is
+ * still found after the deployment's own address changes.
+ */
+export interface StoredHook {
+  target: string;
+  id?: number;
+  url?: string;
+  events: string[];
+  status: ConnectionHookStatus;
+  error?: ConnectionHookError;
+  /** What the token lacks for a `forbidden` one, where GitHub said. */
+  need?: ConnectionHookNeed;
+}
 
 /**
  * The tokens an install that acts as an app holds, such as a Linear workspace's: the access and
@@ -85,6 +134,7 @@ export function createAgentEventConnectionModel(
       id: { type: String, required: true },
       tenantId: String,
       provider: { type: String, enum: connectionProviders, required: true },
+      kind: { type: String, enum: connectionKinds },
       installation: { type: String, required: true },
       account: {
         id: { type: String, required: true },
@@ -93,6 +143,8 @@ export function createAgentEventConnectionModel(
       name: { type: String, maxlength: CONNECTION_NAME_MAX_LENGTH },
       status: { type: String, enum: connectionStatuses, required: true },
       stateAt: Date,
+      providerStatus: { type: String, enum: connectionStatuses },
+      operatorSuspended: Boolean,
       secrets: {
         type: [
           new Schema<SealedSecret>(
@@ -131,6 +183,32 @@ export function createAgentEventConnectionModel(
         select: false,
         default: undefined,
       },
+      token: { type: String, select: false },
+      hooks: {
+        type: [
+          new Schema<StoredHook>(
+            {
+              target: { type: String, required: true },
+              id: Number,
+              url: String,
+              events: { type: [String], default: undefined },
+              status: { type: String, enum: ['active', 'pending', 'failed'], required: true },
+              error: {
+                type: String,
+                enum: ['forbidden', 'missing', 'credential', 'limited', 'unavailable'],
+              },
+              need: { type: String, enum: [...connectionHookNeeds] },
+            },
+            { _id: false },
+          ),
+        ],
+        default: undefined,
+      },
+      hooksAt: Date,
+      desired: { type: Number, min: 0 },
+      applied: { type: Number, min: 0 },
+      removing: Boolean,
+      removedAt: Date,
     },
     { timestamps: true },
   );
@@ -154,6 +232,8 @@ export function createAgentEventConnectionModel(
     { provider: 1, 'credentials.retryAt': 1 },
     { partialFilterExpression: { 'credentials.lostAt': { $exists: true } } },
   );
+  // Token connections by when their webhooks were last reconciled, for the pass that keeps them.
+  schema.index({ kind: 1, hooksAt: 1 }, { partialFilterExpression: { kind: 'github_token' } });
   applyTenantIsolation(schema);
   return mongoose.model<ConnectionRecord>('AgentEventConnection', schema);
 }

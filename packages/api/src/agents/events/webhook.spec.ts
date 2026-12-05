@@ -372,9 +372,12 @@ describe('a delivery to a webhook source', () => {
     ).toMatchObject({ enqueued: 1 });
   });
 
-  it('is not taken at an address by a provider whose installs name the connection', async () => {
-    const result = await createReceive(deps())(on(), 'github', signed('anything', mint()));
-    expect(result).toEqual({ status: 404, body: { code: 'not_found' } });
+  it("is not taken at a source's address by GitHub, which takes addresses only for its own", async () => {
+    const secret = mint();
+    const hooks = await source(secret);
+    const result = await createReceive(deps())(on(), 'github', signed(hooks.id, secret));
+    // GitHub takes addresses for its token connections only: a source's names no secret of its.
+    expect(result).toEqual({ status: 401, body: { code: 'signature' } });
   });
 
   it('arrives over HTTP at the address the route gives a source', async () => {
@@ -420,7 +423,15 @@ describe('the run a delivery starts', () => {
       body: JSON.parse(String(init?.body)) as Record<string, unknown>,
     };
     sent.push(request);
-    const req = { user: request.user, _isAgentTrigger: true as const, body: request.body };
+    const conversationId =
+      typeof request.body.newConversationId === 'string'
+        ? request.body.newConversationId
+        : randomUUID();
+    const req = {
+      user: request.user,
+      _isAgentTrigger: true as const,
+      body: { ...request.body, conversationId },
+    };
     placed.push(
       placeRun([subscriptionSubject(() => host)], {
         req,
@@ -431,7 +442,7 @@ describe('the run a delivery starts', () => {
     return json(200, {
       status: 'started',
       streamId: randomUUID(),
-      conversationId: randomUUID(),
+      conversationId,
       generationCreatedAt: Date.now(),
     });
   };

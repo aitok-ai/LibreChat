@@ -147,6 +147,15 @@ export interface RouteDeps {
     options: AgentTriggerEnqueueOptions,
   ) => Promise<AgentTriggerDeliveryReceipt>;
   /**
+   * The trigger service's join-only enqueue: puts a windowed delivery into the open batch at
+   * the tail of its lane, or nowhere. Absent, an event after a group's start inside its window
+   * continues the conversation in a turn of its own.
+   */
+  join?: (
+    envelope: AgentTriggerEnvelope,
+    options: AgentTriggerEnqueueOptions,
+  ) => Promise<{ joined: false } | { joined: true; replayed: boolean; deliveryKey: string }>;
+  /**
    * The provider's answer on whether an actor may write, for subscriptions that ask for write
    * access. `null` when there is nobody to ask, as when no GitHub App is configured; such a
    * subscription then starts nothing.
@@ -167,7 +176,10 @@ export interface RouteDeps {
    * event is told apart from one already handled by its queue key alone.
    */
   log?: EventLog;
-  /** Whether an event is the deployment's own app acting. Absent, none is. */
+  /**
+   * Whether an event is the deployment's own app acting. Absent, none is. A throw fails the
+   * whole delivery before anything of it is queued, so it is delivered again.
+   */
   own?: (installation: string, occurrence: Occurrence) => Promise<boolean>;
   /**
    * Conversations following the items an event is about. Absent, every event goes to
@@ -213,6 +225,14 @@ function holds(
 
 const exact = (entry: string, value: string) => entry === value;
 const folded = (entry: string, value: string) => entry.toLowerCase() === value.toLowerCase();
+/**
+ * A repository entry: `owner/name` compared without case, or `owner/*` for every repository
+ * of that owner, as an organization's webhook delivers them.
+ */
+const repository = (entry: string, value: string) =>
+  entry.endsWith('/*')
+    ? value.toLowerCase().startsWith(entry.slice(0, -1).toLowerCase())
+    : folded(entry, value);
 
 /**
  * The rules a subscription holds an event to that need nothing but the two of them: that it is
@@ -220,7 +240,7 @@ const folded = (entry: string, value: string) => entry.toLowerCase() === value.t
  * then that its conditions hold. `null` when the event passes; otherwise the first rule it fails.
  *
  * A repository filter entry is the repository's `owner/name`, compared without case as GitHub
- * compares it, or its numeric id. A branch is compared exactly, as Git does. A label is
+ * compares it, `owner/*` for every repository of that owner, or its numeric id. A branch is compared exactly, as Git does. A label is
  * compared without case, as GitHub and Linear keep one label per name whatever its case. A team
  * entry is the team's key, compared without case, or its id. A state is compared exactly, by
  * the name the workspace gave it. A type is the sender's own name for the event, compared
@@ -232,7 +252,7 @@ export function match(subscription: Subscription, occurrence: Occurrence): Skip 
   if (subscription.target !== 'new') return 'target';
   const filters = subscription.filters;
   const { repo, team } = occurrence;
-  if (!holds(filters?.repositories, repo == null ? [] : [repo.name], folded)) {
+  if (!holds(filters?.repositories, repo == null ? [] : [repo.name], repository)) {
     if (!holds(filters?.repositories, repo == null ? [] : [String(repo.id)], exact)) {
       return 'repository';
     }
@@ -269,7 +289,7 @@ function asked(occurrence: Occurrence, actor: Actor): { scope: string; actor: st
 /** What a queued event carries of its occurrence: the same for a real event and a test sample. */
 export function payload(occurrence: Occurrence, key: string): { [key: string]: JsonValue } {
   const { type, item, actor, repo, label, team, occurredAt } = occurrence;
-  const { title, state, url, text, sha, branch, labels, kind, bytes } = occurrence;
+  const { title, state, url, text, sha, branch, labels, kind, bytes, thread } = occurrence;
   return {
     provider: item.provider,
     type,
@@ -287,6 +307,8 @@ export function payload(occurrence: Occurrence, key: string): { [key: string]: J
     ...(labels != null && { labels: [...labels] }),
     ...(kind != null && { kind }),
     ...(bytes != null && { bytes }),
+    // Where a reply goes; read by the run's host, never shown.
+    ...(thread != null && { thread }),
   };
 }
 
@@ -405,6 +427,44 @@ export function createRoute(deps: RouteDeps): Route {
   };
 
   /**
+   * The delivery that starts a conversation with one event under a subscription, as `id`.
+   * Every delivery a group's start gathers is built here, so they share its destination: the
+   * same principal, agent, source, prompt and run.
+   */
+  const fire = (
+    subscription: Subscription,
+    occurrence: Occurrence,
+    id: string,
+    into?: string,
+  ): AgentTriggerEnvelope =>
+    createAgentTriggerEnvelope({
+      mode: 'fire',
+      requestId: randomUUID(),
+      deliveryId: id,
+      receivedAt: now(),
+      principal: {
+        id: subscription.user,
+        ...(subscription.tenantId != null && { tenantId: subscription.tenantId }),
+      },
+      target: { agentId: subscription.agentId },
+      event: {
+        id,
+        type: occurrence.type,
+        occurredAt: occurrence.occurredAt,
+        source: { type: SUBSCRIPTION_SOURCE, id: subscription.id },
+        payload: {
+          ...payload(occurrence, itemKey(occurrence.item)),
+          ...(subscription.window?.scope === 'group' && { groupWindow: true }),
+        },
+      },
+      input: subscription.prompt,
+      run: {
+        metadata: { revision: subscription.revision },
+        ...(into != null && { conversationId: into }),
+      },
+    });
+
+  /**
    * Starts a new conversation with one event under a subscription. `into` is the id reserved
    * for that conversation by the subscription's claim on the event's group: the run then runs on
    * the start lane of that conversation, apart from the turns that continue it, which wait for
@@ -436,40 +496,19 @@ export function createRoute(deps: RouteDeps): Route {
     digest: string,
     ms: number,
     into?: string,
+    group?: string,
   ): Promise<{ state: 'fresh' | 'again' | 'other'; delivery?: string }> => {
     const key = itemKey(occurrence.item);
-    const id = fireId(occurrence, digest);
-    const envelope = createAgentTriggerEnvelope({
-      mode: 'fire',
-      requestId: randomUUID(),
-      deliveryId: id,
-      receivedAt: now(),
-      principal: {
-        id: subscription.user,
-        ...(subscription.tenantId != null && { tenantId: subscription.tenantId }),
-      },
-      target: { agentId: subscription.agentId },
-      event: {
-        id,
-        type: occurrence.type,
-        occurredAt: occurrence.occurredAt,
-        source: { type: SUBSCRIPTION_SOURCE, id: subscription.id },
-        payload: payload(occurrence, key),
-      },
-      input: subscription.prompt,
-      run: {
-        metadata: { revision: subscription.revision },
-        ...(into != null && { conversationId: into }),
-      },
-    });
+    const envelope = fire(subscription, occurrence, fireId(occurrence, digest), into);
     try {
-      // One lane per subscription and item: runs about one pull request start in order.
+      // One lane per subscription and item: runs about one pull request start in order. A
+      // group's start gathers by the group, so the events after it in the window can join it.
       const receipt = await deps.enqueue(envelope, {
         orderingKey:
           into == null
             ? `event_${hash([subscription.id, key])}`
             : startLane(subscription.user, into),
-        ...gathered([key, subscription.revision], ms),
+        ...gathered([group ?? key, subscription.revision], ms),
       });
       return { state: receipt.replayed ? 'again' : 'fresh', delivery: receipt.deliveryKey };
     } catch (error) {
@@ -492,6 +531,7 @@ export function createRoute(deps: RouteDeps): Route {
     occurrence: Occurrence,
     digest: string,
     ms: number,
+    group?: string,
   ): Promise<Queued> => {
     const key = itemKey(occurrence.item);
     const id = `${occurrence.item.provider}_${hash([digest, occurrence.type, key, watch.id])}`;
@@ -514,14 +554,18 @@ export function createRoute(deps: RouteDeps): Route {
         type: occurrence.type,
         occurredAt: occurrence.occurredAt,
         source: { type: SUBSCRIPTION_SOURCE, id: subscription.id },
-        payload: { ...payload(occurrence, key), watch: watch.id },
+        payload: {
+          ...payload(occurrence, key),
+          watch: watch.id,
+          ...(subscription.window?.scope === 'group' && { groupWindow: true }),
+        },
       },
       input: subscription.prompt,
     });
     try {
       const receipt = await deps.enqueue(envelope, {
         orderingKey: lane(watch.user, watch.conversationId),
-        ...gathered([key, subscription.revision, watch.id], ms),
+        ...gathered([group ?? key, subscription.revision, watch.id], ms),
       });
       return { fresh: !receipt.replayed, delivery: receipt.deliveryKey, mode: 'continue' };
     } catch (error) {
@@ -547,7 +591,14 @@ export function createRoute(deps: RouteDeps): Route {
     digest: string,
     ms: number,
   ): Promise<Queued> => {
-    const queued = await queue(subscription, occurrence, digest, ms, claim.conversationId);
+    const queued = await queue(
+      subscription,
+      occurrence,
+      digest,
+      ms,
+      claim.conversationId,
+      claim.item,
+    );
     if (queued.state === 'other') {
       if (claim.pending) await deps.watches?.release?.(claim.id);
       return { fresh: false, mode: 'start' };
@@ -555,6 +606,58 @@ export function createRoute(deps: RouteDeps): Route {
     if (claim.pending) await deps.watches?.publish?.(claim.id);
     return { fresh: queued.state === 'fresh', delivery: queued.delivery, mode: 'start' };
   };
+
+  /**
+   * Puts an event about a group into the batch its start is gathering, while that start has not
+   * run and its window is open: the conversation then begins with every event of its first burst
+   * in one turn. `null` when there is nothing to join; the event then continues the
+   * conversation instead. Broader groups gather across items only when the owner opted in.
+   *
+   * Joining is the subscription's own route for the event, as continuing is, so the event log
+   * keys both by the event and subscription alone: an event joined or continued before is not
+   * routed again, whichever way it went and whatever changed since.
+   */
+  const join = async (
+    claim: Watch,
+    subscription: Subscription,
+    occurrence: Occurrence,
+    digest: string,
+    ms: number,
+  ): Promise<Queued | null> => {
+    if (
+      deps.join == null ||
+      ms <= 0 ||
+      (subscription.group?.by !== 'item' && subscription.window?.scope !== 'group')
+    )
+      return null;
+    const key = itemKey(occurrence.item);
+    const id = `${occurrence.item.provider}_${hash([digest, occurrence.type, key, 'join', claim.id])}`;
+    // The store settles a key held with other content itself, by whether that row joined.
+    const result = await deps.join(fire(subscription, occurrence, id, claim.conversationId), {
+      orderingKey: startLane(subscription.user, claim.conversationId),
+      ...gathered([claim.item, subscription.revision], ms),
+    });
+    if (!result.joined) return null;
+    return { fresh: !result.replayed, delivery: result.deliveryKey, mode: 'start' };
+  };
+
+  /** An event about a group its claim holds: into the start's first burst, or after it. */
+  const proceed = async (
+    claim: Watch,
+    subscription: Subscription,
+    occurrence: Occurrence,
+    digest: string,
+    ms: number,
+  ): Promise<Queued> =>
+    (await join(claim, subscription, occurrence, digest, ms)) ??
+    continueWatch(
+      claim,
+      subscription,
+      occurrence,
+      digest,
+      ms,
+      subscription.window?.scope === 'group' ? claim.item : undefined,
+    );
 
   /** True when a watch may still continue its conversation under this subscription here. */
   const binds = (
@@ -785,7 +888,7 @@ export function createRoute(deps: RouteDeps): Route {
               plan(about, () =>
                 held.origin === origin
                   ? start(held, subscription, occurrence, identity, ms)
-                  : continueWatch(held, subscription, occurrence, identity, ms),
+                  : proceed(held, subscription, occurrence, identity, ms),
               );
               return;
             }
@@ -817,7 +920,7 @@ export function createRoute(deps: RouteDeps): Route {
               // the conversation. Any other continues the one the claim started.
               return claim.won || first.origin === origin
                 ? start(first, subscription, occurrence, identity, ms)
-                : continueWatch(first, subscription, occurrence, identity, ms);
+                : proceed(first, subscription, occurrence, identity, ms);
             });
           })(),
         );

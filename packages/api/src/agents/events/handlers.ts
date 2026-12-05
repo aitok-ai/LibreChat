@@ -1,9 +1,12 @@
 import { logger } from '@librechat/data-schemas';
 import {
   whenFits,
+  Permissions,
   isAgentEventType,
   refusedPlaceholders,
   SUBSCRIPTION_SHAPES,
+  subscriptionShape,
+  supportsGroupWindow,
   placeholders,
   subscriptionCreateSchema,
   subscriptionUpdateSchema,
@@ -17,7 +20,9 @@ import type {
   SubscriptionActors,
   SubscriptionWindow,
   SubscriptionGroup,
+  SubscriptionAction,
   SubscriptionWhen,
+  ConnectionHookRefusal,
   ConnectionChoice,
   SubscriptionRun,
   EventActivity,
@@ -32,15 +37,20 @@ import type {
   TriggerRuns,
   EventLogs,
   IUser,
+  AppConfig,
 } from '@librechat/data-schemas';
 import type { Response } from 'express';
+import type { ResolveChatProjectContextDeps } from '~/projects/context';
 import type { RunGrantHandlers } from '~/agents/authority/handlers';
 import type { RunGrantService } from '~/agents/authority/service';
+import type { ProjectsAccessDeps } from '~/projects/access';
 import type { AgentAccess } from '~/schedules/access';
 import type { RunSettings } from './settings';
 import type { ServerRequest } from '~/types';
 import { createRunGrantHandlers } from '~/agents/authority/handlers';
+import { isSameChatProjectTenant } from '~/projects/context';
 import { getSafeErrorMetadata } from '~/utils/errors';
+import { canUseProjects } from '~/projects/access';
 import { RUN_DEFAULTS } from './settings';
 import { ACTOR_RULES } from './controls';
 import { preview } from './preview';
@@ -53,12 +63,21 @@ export const DEFAULT_SUBSCRIPTION_ACTORS: SubscriptionActors = 'write';
  * is gone or the owner may not run it. `connection_not_found`: no connection of the caller's
  * tenant by that id. `subscription_placeholder`: the instructions place a text field, which
  * its author outside the deployment would then be writing (`refusedPlaceholders`).
+ * `subscription_repositories`: a subscription on a token connection names no repository as
+ * `owner/name` or `owner/*`, so there is nowhere to make its webhook. `subscription_hooks`:
+ * the connection's token may not manage the webhooks of a repository or organization it names.
+ * `connection_unavailable`: the connection's provider could not be asked; try again.
  */
 export type SubscriptionCode =
   | 'subscription_invalid'
   | 'subscription_placeholder'
+  | 'subscription_repositories'
+  | 'subscription_hooks'
+  | 'connection_unavailable'
   | 'subscription_not_found'
   | 'subscription_conflict'
+  | 'project_unavailable'
+  | 'project_selection_unavailable'
   | 'agent_unavailable'
   | 'connection_not_found'
   | 'subscription_unavailable';
@@ -66,8 +85,13 @@ export type SubscriptionCode =
 const statuses: Record<SubscriptionCode, number> = {
   subscription_invalid: 400,
   subscription_placeholder: 400,
+  subscription_repositories: 400,
+  subscription_hooks: 403,
+  connection_unavailable: 503,
   subscription_not_found: 404,
   subscription_conflict: 409,
+  project_unavailable: 404,
+  project_selection_unavailable: 409,
   agent_unavailable: 403,
   connection_not_found: 404,
   subscription_unavailable: 500,
@@ -79,6 +103,8 @@ export interface SubscriptionHandlersDeps {
   connections: Pick<Connections, 'get' | 'list'>;
   /** The caller's access to an agent now. */
   access: (agentId: string, user: IUser) => Promise<AgentAccess>;
+  projects?: ProjectsAccessDeps & Pick<ResolveChatProjectContextDeps, 'getChatProject'>;
+  getAppConfig?: (options: { baseOnly: true }) => Promise<AppConfig | undefined>;
   /** Who may start a run, for a subscription created without saying. Absent: `write`. */
   actors?: (user: IUser) => SubscriptionActors;
   /** The service that holds subscriptions' grants, built on first use. */
@@ -107,6 +133,40 @@ export interface SubscriptionHandlersDeps {
    * not given away. Absent, every connection of the tenant is usable, as before sharing.
    */
   usable?: (connection: Connection, user: IUser) => Promise<boolean>;
+  /** Fresh view permission for activity. The execution allowance may still be cached. */
+  visible: (resourceIds: string[], user: IUser) => Promise<ReadonlySet<string>>;
+  /**
+   * Connections that are someone's own token, whose webhooks the deployment makes for their
+   * subscriptions. Absent, a subscription on one is saved with no check and no webhook is made
+   * until the next reconcile pass.
+   */
+  tokens?: TokenUpkeep;
+}
+
+/** What saving a subscription on a token connection asks of its webhooks. */
+export interface TokenUpkeep {
+  /**
+   * Whether webhooks for these filters can be made with the connection's token: `ok`, no
+   * repository to make one on (`repositories`), no such token connection held (`connection`),
+   * GitHub could not be asked (`unavailable`), or not allowed, naming where and what the token
+   * lacks there where GitHub said (`forbidden`).
+   */
+  check: (
+    connection: Connection,
+    filters: Subscription['filters'] | null | undefined,
+  ) => Promise<
+    | 'ok'
+    | 'repositories'
+    | 'connection'
+    | 'unavailable'
+    | { code: 'forbidden'; detail: ConnectionHookRefusal }
+  >;
+  /**
+   * Records that a connection's webhooks must be brought in line again, and wakes the job that
+   * does it. Awaited: a save whose change could not be recorded fails rather than reporting
+   * success with webhooks left stale.
+   */
+  changed: (connection: string) => Promise<void>;
 }
 
 export interface SubscriptionHandlers {
@@ -119,6 +179,13 @@ export interface SubscriptionHandlers {
   connections: (req: ServerRequest, res: Response) => Promise<void>;
   /** What the caller's subscription's latest events did, the latest first. */
   activity: (req: ServerRequest, res: Response) => Promise<void>;
+  /** What the latest events did across every subscription the caller owns, the latest first. */
+  feed: (req: ServerRequest, res: Response) => Promise<void>;
+  /**
+   * What the latest events did across every subscription of the caller's tenant partition. Only
+   * whoever manages events there is routed to it.
+   */
+  tenantFeed: (req: ServerRequest, res: Response) => Promise<void>;
   /** A sample of one event type run through the caller's subscription's rules; runs nothing. */
   test: (req: ServerRequest, res: Response) => Promise<void>;
   /** The grant of the caller's subscription in the request's path: read, confirm, revoke. */
@@ -126,7 +193,11 @@ export interface SubscriptionHandlers {
 }
 
 class Refusal extends Error {
-  constructor(readonly code: SubscriptionCode) {
+  constructor(
+    readonly code: SubscriptionCode,
+    /** Sent with the code for `subscription_hooks`: names only, never a provider's text. */
+    readonly detail?: ConnectionHookRefusal,
+  ) {
     super(code);
   }
 }
@@ -158,17 +229,25 @@ function shown(run: Awaited<ReturnType<TriggerRuns['recent']>>[number]): Subscri
       firedAt: new Date(run.firedAt).toISOString(),
       ...(run.error != null && CODE.test(run.error) && { reason: run.error }),
       ...(run.conversationId && { conversationId: run.conversationId }),
+      ...(run.reply != null && {
+        reply: {
+          status: run.reply.state,
+          ...(run.reply.code != null && CODE.test(run.reply.code) && { code: run.reply.code }),
+        },
+      }),
     },
   ];
 }
 
-/** One log entry as its owner is shown it, with the run it started where one is on record. */
-function activityOf(
-  entry: EventLogEntry,
-  runs: ReadonlyMap<string, Awaited<ReturnType<TriggerRuns['delivered']>>[number]['run']>,
-): EventActivity {
-  const run = entry.delivery != null ? runs.get(entry.delivery) : undefined;
+type DeliveredRun = Awaited<ReturnType<TriggerRuns['delivered']>>[number]['run'];
+
+/**
+ * One log entry as its reader is shown it, with the run it started where one is on record. A
+ * list across subscriptions also names the subscription and its agent.
+ */
+function activityOf(entry: EventLogEntry, run?: DeliveredRun, across = false): EventActivity {
   return {
+    ...(across && { subscription: entry.subscription, agentId: entry.agentId }),
     id: entry.key,
     type: entry.type,
     ...(entry.occurredAt != null && { occurredAt: new Date(entry.occurredAt).toISOString() }),
@@ -185,6 +264,13 @@ function activityOf(
         status: run.status,
         ...(run.error != null && CODE.test(run.error) && { reason: run.error }),
         ...(run.conversationId && { conversationId: run.conversationId }),
+        // How posting its answer back went: the run's after-the-run step, shown with it.
+        ...(run.reply != null && {
+          reply: {
+            status: run.reply.state,
+            ...(run.reply.code != null && CODE.test(run.reply.code) && { code: run.reply.code }),
+          },
+        }),
       },
     }),
   };
@@ -225,6 +311,7 @@ interface Shaped {
   prompt?: string;
   when?: SubscriptionWhen | null;
   group?: SubscriptionGroup | null;
+  after?: SubscriptionAction[] | null;
 }
 
 /**
@@ -240,7 +327,7 @@ interface Shaped {
  * that text outside the deployment would then be writing the agent's instructions.
  */
 function fits(shaped: Shaped, connection: Connection): void {
-  const shape = SUBSCRIPTION_SHAPES[connection.provider];
+  const shape = subscriptionShape(connection);
   const set = Object.keys(shaped.filters ?? {}) as SubscriptionFilterKey[];
   if (
     set.some((key) => !shape.filters.includes(key)) ||
@@ -249,12 +336,25 @@ function fits(shaped: Shaped, connection: Connection): void {
     (shaped.window != null && !shape.window) ||
     (shaped.watch === true && !shape.watch) ||
     (shaped.when != null && shape.conditions !== true) ||
-    (shaped.group != null && !(shape.groups ?? []).includes(shaped.group.by))
+    (shaped.group != null && !(shape.groups ?? []).includes(shaped.group.by)) ||
+    (shaped.after?.some((action) => action.kind === 'reply') === true && shape.reply !== true)
   ) {
     throw new Refusal('subscription_invalid');
   }
   if (shaped.prompt != null && refusedPlaceholders(shaped.prompt, connection.provider).length > 0)
     throw new Refusal('subscription_placeholder');
+}
+
+/** Validates the effective settings, including fields a partial edit left untouched. */
+function fitsWindow({ window, group, after }: Shaped, connection: Connection): void {
+  if (window?.scope !== 'group') return;
+  if (
+    subscriptionShape(connection).groupWindow !== true ||
+    !supportsGroupWindow(group?.by) ||
+    after?.some((action) => action.kind === 'reply') === true
+  ) {
+    throw new Refusal('subscription_invalid');
+  }
 }
 
 /**
@@ -289,7 +389,7 @@ function grouping(connection: Connection): SubscriptionGroup | undefined {
  * instructions only when they place a field, since which fields are text is the provider's.
  */
 const shapes = (patch: Shaped & { events?: unknown }): boolean =>
-  ['events', 'filters', 'actors', 'bots', 'window', 'watch', 'when', 'group'].some(
+  ['events', 'filters', 'actors', 'bots', 'window', 'watch', 'when', 'group', 'after'].some(
     (key) => patch[key as keyof typeof patch] !== undefined,
   ) ||
   (patch.prompt != null && placeholders(patch.prompt).length > 0);
@@ -300,6 +400,24 @@ const shapes = (patch: Shaped & { events?: unknown }): boolean =>
  * did not exist.
  */
 export function createSubscriptionHandlers(deps: SubscriptionHandlersDeps): SubscriptionHandlers {
+  const projectSelectionEnabled = async () =>
+    deps.projects != null &&
+    (await deps.getAppConfig?.({ baseOnly: true }))?.endpoints?.agents?.events?.projectSelection ===
+      true;
+
+  async function checkProject(user: IUser, id: string, selecting: boolean): Promise<void> {
+    if (selecting && !(await projectSelectionEnabled()))
+      throw new Refusal('project_selection_unavailable');
+    const projects = deps.projects;
+    if (projects == null) throw new Refusal('project_unavailable');
+    const [allowed, project] = await Promise.all([
+      canUseProjects(user, Permissions.USE, projects),
+      projects.getChatProject(user.id, id),
+    ]);
+    if (!allowed || project == null || !isSameChatProjectTenant(project.tenantId, user.tenantId))
+      throw new Refusal('project_unavailable');
+  }
+
   /** The caller's subscription by id in their tenant, or `null`. */
   const mine = async (req: ServerRequest): Promise<Subscription | null> => {
     const user = req.user;
@@ -317,6 +435,19 @@ export function createSubscriptionHandlers(deps: SubscriptionHandlersDeps): Subs
     const found = await deps.connections.get(id);
     if (!found || !(await usable(found, user))) throw new Refusal('connection_not_found');
     return found;
+  };
+
+  /** Refuses filters a token connection could make no webhook for, before anything is saved. */
+  const hookable = async (
+    target: Connection,
+    filters: Subscription['filters'] | null | undefined,
+  ): Promise<void> => {
+    if (target.kind !== 'github_token' || deps.tokens == null) return;
+    const answer = await deps.tokens.check(target, filters);
+    if (answer === 'repositories') throw new Refusal('subscription_repositories');
+    if (answer === 'connection') throw new Refusal('connection_not_found');
+    if (answer === 'unavailable') throw new Refusal('connection_unavailable');
+    if (answer !== 'ok') throw new Refusal('subscription_hooks', answer.detail);
   };
 
   /** The most conditions one subscription may hold, as the deployment now sets it. */
@@ -355,9 +486,86 @@ export function createSubscriptionHandlers(deps: SubscriptionHandlersDeps): Subs
         const code = error instanceof Refusal ? error.code : 'subscription_unavailable';
         if (!(error instanceof Refusal))
           logger.error('[events] Subscription request failed', getSafeErrorMetadata(error));
-        res.status(statuses[code]).json({ code });
+        const detail = error instanceof Refusal ? error.detail : undefined;
+        res.status(statuses[code]).json({ code, ...(detail != null && { detail }) });
       }
     };
+
+  const visibleConnections = async (
+    connections: readonly Connection[],
+    user: IUser,
+  ): Promise<string[]> => {
+    const visible = await deps.visible(
+      connections.flatMap(({ resourceId }) => (resourceId ? [resourceId] : [])),
+      user,
+    );
+    return connections
+      .filter(({ resourceId }) => resourceId && visible.has(resourceId))
+      .map(({ id }) => id);
+  };
+
+  /**
+   * A page of log entries across subscriptions, each with the run it started. A run is kept
+   * under its subscription and owner, so runs are read once per pair on the page, in parallel.
+   */
+  const across = async (
+    req: ServerRequest & { user: IUser },
+    res: Response,
+    scope: { owner: string } | { tenant: true },
+  ): Promise<void> => {
+    const before = startOf((req.query as { before?: unknown }).before);
+    const [bounds, connections] = await Promise.all([
+      deps.bounds?.(),
+      'owner' in scope && deps.log
+        ? deps.connections.list().then((listed) => visibleConnections(listed, req.user))
+        : undefined,
+    ]);
+    const size = bounds?.activity ?? RUN_DEFAULTS.activity;
+    const entries =
+      (await deps.log?.list(scope, {
+        ...(before != null && { before }),
+        ...(connections != null && { connections }),
+        limit: size + 1,
+      })) ?? [];
+    const page = entries.slice(0, size);
+    const pairs = new Map<string, { subscription: string; owner: string; keys: string[] }>();
+    for (const entry of page) {
+      if (entry.delivery == null) continue;
+      const pair = `${entry.subscription}\u0000${entry.user}`;
+      const found = pairs.get(pair) ?? {
+        subscription: entry.subscription,
+        owner: entry.user,
+        keys: [],
+      };
+      found.keys.push(entry.delivery);
+      pairs.set(pair, found);
+    }
+    const tenantId = req.user.tenantId ?? null;
+    const read = await Promise.all(
+      [...pairs.entries()].map(async ([pair, { subscription, owner, keys }]) => {
+        const runs =
+          (await deps.runs?.delivered?.(
+            { subject: { kind: 'subscription', id: subscription }, owner, tenantId },
+            keys,
+          )) ?? [];
+        return runs.map(({ key, run }) => [`${pair}\u0000${key}`, run] as const);
+      }),
+    );
+    const byKey = new Map(read.flat());
+    const next = entries.length > size ? page[page.length - 1] : undefined;
+    res.json({
+      activity: page.map((entry) =>
+        activityOf(
+          entry,
+          entry.delivery != null
+            ? byKey.get(`${entry.subscription}\u0000${entry.user}\u0000${entry.delivery}`)
+            : undefined,
+          true,
+        ),
+      ),
+      ...(next != null && { next: cursorOf(next) }),
+    });
+  };
 
   return {
     list: handler(async (req, res) => {
@@ -382,6 +590,7 @@ export function createSubscriptionHandlers(deps: SubscriptionHandlersDeps): Subs
         actors: [...ACTOR_RULES],
         placeholders: true,
         rules: limit,
+        reply: true,
       });
     }),
 
@@ -408,18 +617,22 @@ export function createSubscriptionHandlers(deps: SubscriptionHandlersDeps): Subs
       const [target] = await Promise.all([
         connection(input.connection, req.user),
         agent(input.agentId, req.user),
+        input.chatProjectId != null && checkProject(req.user, input.chatProjectId, true),
       ]);
       events(input.events, target);
       fits(input, target);
       if (input.when != null) conditions(input.when, input.events, await rules());
+      await hookable(target, input.filters);
       const actors =
         input.actors ?? preferred(target, deps.actors?.(req.user) ?? DEFAULT_SUBSCRIPTION_ACTORS);
       const group = input.group ?? grouping(target);
+      fitsWindow({ ...input, group }, target);
       const subscription = await deps.subscriptions.create(req.user.id, {
         ...input,
         actors,
         ...(group != null && { group }),
       });
+      if (target.kind === 'github_token') await deps.tokens?.changed(target.id);
       res.status(201).json(subscription);
     }),
 
@@ -429,33 +642,56 @@ export function createSubscriptionHandlers(deps: SubscriptionHandlersDeps): Subs
       const current = await mine(req);
       if (!current) throw new Refusal('subscription_not_found');
       const { expectedRevision, ...patch } = parsed.data;
+      if (expectedRevision !== undefined && expectedRevision !== current.revision)
+        throw new Refusal('subscription_conflict');
+      const projectEdit = patch.chatProjectId !== undefined;
+      const project = projectEdit ? patch.chatProjectId : current.chatProjectId;
       // Read only for an edit whose meaning depends on the provider.
       // Turning it off needs no access to the agent or its connection: an owner who lost
       // either can still stop it.
       const stopping =
         patch.enabled === false && Object.keys(patch).every((key) => key === 'enabled');
+      const windowEdit =
+        patch.window !== undefined || patch.group !== undefined || patch.after !== undefined;
       if (shapes(patch) || !stopping) {
         const target = await connection(current.connection, req.user);
         if (patch.events) events(patch.events, target);
         fits(patch, target);
+        if (windowEdit) fitsWindow({ ...current, ...patch }, target);
         // The conditions are held to the events they will apply to: an edit of either is
         // checked against the other as it will stand.
         const when = patch.when === undefined ? current.when : patch.when;
         if (when != null && (patch.when !== undefined || patch.events != null)) {
           conditions(when, patch.events ?? current.events, await rules());
         }
+        // Where its webhooks go is held to the filters as they will stand.
+        if (patch.filters !== undefined || patch.events != null) {
+          await hookable(target, patch.filters === undefined ? current.filters : patch.filters);
+        }
       }
-      if (!stopping) await agent(current.agentId, req.user);
+      if (!stopping) {
+        await Promise.all([
+          agent(current.agentId, req.user),
+          project != null &&
+            (projectEdit || patch.enabled === true) &&
+            checkProject(req.user, project, project !== current.chatProjectId),
+        ]);
+      }
       const written = await deps.subscriptions.update(
         current.id,
         req.user.id,
         patch,
-        expectedRevision,
+        // Grouping and replies can be edited separately; hold validation to the same revision.
+        expectedRevision ??
+          (windowEdit || projectEdit || (patch.enabled === true && project != null)
+            ? current.revision
+            : undefined),
       );
       if (!written.ok)
         throw new Refusal(
           written.error.code === 'conflict' ? 'subscription_conflict' : 'subscription_not_found',
         );
+      await deps.tokens?.changed(current.connection);
       res.json(written.value);
     }),
 
@@ -472,18 +708,22 @@ export function createSubscriptionHandlers(deps: SubscriptionHandlersDeps): Subs
             getSafeErrorMetadata(error),
           ),
         );
+      await deps.tokens?.changed(current.connection);
       res.status(204).end();
     }),
 
     activity: handler(async (req, res) => {
       const before = startOf((req.query as { before?: unknown }).before);
-      const size = (await deps.bounds?.())?.activity ?? RUN_DEFAULTS.activity;
-      const current = await mine(req);
+      const [bounds, current] = await Promise.all([deps.bounds?.(), mine(req)]);
       if (!current) throw new Refusal('subscription_not_found');
+      const found = await deps.connections.get(current.connection);
+      if (!found || (await visibleConnections([found], req.user)).length === 0)
+        throw new Refusal('connection_not_found');
+      const size = bounds?.activity ?? RUN_DEFAULTS.activity;
       const entries =
         (await deps.log?.list(
           { subscription: current.id, owner: req.user.id },
-          { ...(before != null && { before }), limit: size + 1 },
+          { ...(before != null && { before }), connections: [found.id], limit: size + 1 },
         )) ?? [];
       const page = entries.slice(0, size);
       const keys = page.flatMap((entry) => (entry.delivery != null ? [entry.delivery] : []));
@@ -501,9 +741,19 @@ export function createSubscriptionHandlers(deps: SubscriptionHandlersDeps): Subs
       const byKey = new Map(runs.map(({ key, run }) => [key, run] as const));
       const next = entries.length > size ? page[page.length - 1] : undefined;
       res.json({
-        activity: page.map((entry) => activityOf(entry, byKey)),
+        activity: page.map((entry) =>
+          activityOf(entry, entry.delivery != null ? byKey.get(entry.delivery) : undefined),
+        ),
         ...(next != null && { next: cursorOf(next) }),
       });
+    }),
+
+    feed: handler(async (req, res) => {
+      await across(req, res, { owner: req.user.id });
+    }),
+
+    tenantFeed: handler(async (req, res) => {
+      await across(req, res, { tenant: true });
     }),
 
     test: handler(async (req, res) => {
@@ -520,16 +770,24 @@ export function createSubscriptionHandlers(deps: SubscriptionHandlersDeps): Subs
       // The store reads only the caller's side: their tenant's connections, or the tenantless,
       // and of those only the ones shared with the caller. Each says what a subscription on it
       // may set, so an editor offers nothing the server would refuse.
-      const listed = await deps.connections.list();
+      const [listed, projectSelection] = await Promise.all([
+        deps.connections.list(),
+        projectSelectionEnabled(),
+      ]);
       const allowed = await Promise.all(listed.map((found) => usable(found, req.user)));
       const connections: ConnectionChoice[] = listed
         .filter((_, i) => allowed[i])
-        .map(({ id, provider, account, status }) => ({
+        .map(({ id, provider, account, status, kind, name }) => ({
           id,
           provider,
-          account: account.name,
+          // A token connection is shown by the name its owner gave it, where they gave one.
+          account: kind === 'github_token' ? (name ?? account.name) : account.name,
           status,
-          shape: SUBSCRIPTION_SHAPES[provider],
+          shape: {
+            ...subscriptionShape({ provider, ...(kind != null && { kind }) }),
+            ...(projectSelection && { projectSelection }),
+          },
+          ...(kind != null && { kind }),
         }));
       res.json({ connections });
     }),

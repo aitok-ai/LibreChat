@@ -33,10 +33,14 @@ const {
   stampMessageTrigger,
   isUnpersistedPreliminaryParent,
   startAgentProjectContextResolution,
+  projectsAccessFor,
   assertChatProjectInstructions,
   getChatProjectTurnFailure,
   resolveConversationAnchor,
   attachConversationCreatedAt,
+  getConversationWriteContext,
+  isExistingEventProjectTurn,
+  getPromptAnchorMetadata,
   getAgentStartupTelemetry,
   acceptAgentStartupTelemetry,
   isSteerPreemptSupported,
@@ -60,11 +64,16 @@ const {
   logAgentMemorySnapshot,
   getCodeWorkspaceSelectionErrorDetails,
   getAgentErrorMetadata,
-  shouldPersistCodeWorkspaceInitializationError,
+  shouldPersistEventInitializationError,
+  getInitializedAgentJobMetadata,
+  ensureEventTurnConversation,
+  canPersistEventFireError,
+  persistEventTurnSnapshot,
   resolvePersistableCodeEnvironmentDecision,
   getFailedTurnTraceFields,
   resolveFailedTurnContent,
   savePrivateTextMessage,
+  getTurnSaveMetadata,
   savePrivateTextErrorTurn,
   getUserFacingGenerationError,
   stampPreliminaryPrivateTextMessage,
@@ -79,6 +88,7 @@ const {
   describeCreatedTurn,
 
   admitTurnTitle,
+  settleStoppedTurn,
 } = require('@librechat/api');
 const { disposeClient } = require('~/server/cleanup');
 const {
@@ -96,6 +106,7 @@ const {
   getConvo,
   getChatProject,
   getProjectFiles,
+  getRoleByName,
   getAgentEventActorSnapshot,
   commitAgentEventActorState,
   storeAgentEventActorSuspension,
@@ -398,6 +409,7 @@ async function saveErrorTurn(
     const { isContinued, isRegenerate, editedContent, responseMessageId, overrideParentMessageId } =
       req.body ?? {};
     if (
+      !canPersistEventFireError(req) ||
       isContinued ||
       editedContent != null ||
       (responseMessageId && !isRegenerate) ||
@@ -464,15 +476,8 @@ async function saveErrorTurn(
 
     const userId = req.user.id;
     const reqCtx = {
+      ...getConversationWriteContext(req),
       messageHistoryRevision: req.observedHistory?.revision,
-      userId,
-      isTemporary:
-        req?._agentEventBindingRetention?.isTemporary ??
-        req?.resolvedConversation?.isTemporary ??
-        req?.body?.isTemporary,
-      expiredAt:
-        req?._agentEventBindingRetention?.expiredAt ?? req?.resolvedConversation?.expiredAt,
-      interfaceConfig: req?.config?.interfaceConfig,
     };
     /** The existing-row settlement (which row a failed turn settles, and
      *  whether its error row may be written at all) lives in @librechat/api;
@@ -511,6 +516,45 @@ async function saveErrorTurn(
     const model = getAgentResponseModel(req, endpointOption);
     const iconURL = getEndpointIconURL(req, endpointOption);
 
+    const agentId = endpointOption?.agent_id ?? req.body?.agent_id;
+    const chatProjectId = req.chatProjectContext?.projectId;
+    const seedConvo = isNewConvo || req.resolvedConversation === null;
+    /** A stored turn seals the decision it ran under, on a saved chat as much as on a new one: the
+     * error turn below enters the conversation, so leaving its validated decision out would let a
+     * retry choose a different workspace than the failure already recorded. The resolver the
+     * streaming saves already use decides what this turn may write, so an error turn and a
+     * completed one record a decision under one rule. */
+    const decisionFields = resolvePersistableCodeEnvironmentDecision({
+      conversationId,
+      decision: req._codeEnvironmentDecision,
+      conversation: req.resolvedConversation,
+    });
+    const convoFields = seedConvo
+      ? {
+          ...(endpoint != null && { endpoint }),
+          ...(endpointOption?.endpointType != null && {
+            endpointType: endpointOption.endpointType,
+          }),
+          ...(model != null && { model }),
+          ...(iconURL != null && { iconURL }),
+          ...(endpointOption?.spec != null && { spec: endpointOption.spec }),
+          ...(agentId != null && { agent_id: agentId }),
+          ...(typeof chatProjectId === 'string' && chatProjectId.length > 0 && { chatProjectId }),
+          ...decisionFields,
+        }
+      : decisionFields;
+    await ensureEventTurnConversation(
+      { getConvo, saveConvo },
+      {
+        req,
+        conversationId,
+        endpoint,
+        endpointOptions: convoFields,
+        agentId: initialAgentId,
+        context,
+      },
+    );
+
     if (userMessage) {
       const savedUserMessage = await savePrivateTextMessage(
         saveMessage,
@@ -524,7 +568,7 @@ async function saveErrorTurn(
           error: false,
           unfinished: false,
         },
-        { context },
+        getTurnSaveMetadata(req, context),
       );
       if (!savedUserMessage) {
         throw new Error('Failed user message could not be persisted');
@@ -560,39 +604,13 @@ async function saveErrorTurn(
       throw new Error('Failed response message could not be persisted');
     }
 
-    const agentId = endpointOption?.agent_id ?? req.body?.agent_id;
-    const chatProjectId = req.chatProjectContext?.projectId;
-    const seedConvo = isNewConvo || req.resolvedConversation === null;
-    /** A stored turn seals the decision it ran under, on a saved chat as much as on a new one: the
-     * error turn below enters the conversation, so leaving its validated decision out would let a
-     * retry choose a different workspace than the failure already recorded. The resolver the
-     * streaming saves already use decides what this turn may write, so an error turn and a
-     * completed one record a decision under one rule. */
-    const decisionFields = resolvePersistableCodeEnvironmentDecision({
-      conversationId,
-      decision: req._codeEnvironmentDecision,
-      conversation: req.resolvedConversation,
-    });
-    const convoFields = seedConvo
-      ? {
-          ...(endpoint != null && { endpoint }),
-          ...(endpointOption?.endpointType != null && {
-            endpointType: endpointOption.endpointType,
-          }),
-          ...(model != null && { model }),
-          ...(iconURL != null && { iconURL }),
-          ...(endpointOption?.spec != null && { spec: endpointOption.spec }),
-          ...(agentId != null && { agent_id: agentId }),
-          ...(typeof chatProjectId === 'string' && chatProjectId.length > 0 && { chatProjectId }),
-          ...decisionFields,
-        }
-      : decisionFields;
     await saveConvo(
       reqCtx,
       { conversationId, ...convoFields },
       seedConvo
         ? {
             context,
+            noUpsert: isExistingEventProjectTurn(req, conversationId),
             initialAgentId:
               typeof initialAgentId === 'string' && !isEphemeralAgentId(initialAgentId)
                 ? initialAgentId
@@ -973,6 +991,8 @@ const ResumableAgentController = async (req, res, next, initializeClient, genera
     getConvo,
     getChatProject,
     getProjectFiles,
+    canUseProjects: projectsAccessFor(req.user, { getRoleByName }),
+    projectsConfig: req.config?.projects,
   });
 
   /** A newly bound actor conversation has no child messages yet, so its first
@@ -1660,10 +1680,11 @@ const ResumableAgentController = async (req, res, next, initializeClient, genera
   req._agentEventTriggerProjection = getAgentEventTriggerProjection(agentEventDelivery);
 
   try {
-    assertChatProjectInstructions({
-      context: await chatProjectContextPromise,
-      filters: req.config?.filters,
-    });
+    const [context, anchor] = await Promise.all([
+      chatProjectContextPromise,
+      conversationAnchorPromise,
+    ]);
+    assertChatProjectInstructions({ context, filters: req.config?.filters });
     const mcpRequestBody = createMCPRuntimeRequestBody({
       messageId: preallocatedResponseMessageId,
       conversationId: effectiveConversationId,
@@ -1711,6 +1732,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, genera
         idempotencyClaimToken: ownedIdempotencyClaim.claimToken,
       }),
       initialMetadata: {
+        ...getPromptAnchorMetadata(req.config, anchor.createdAt),
         messageHistoryRevision: req.resolvedConversation?.messageHistoryRevision,
         conversationId,
         isNewConversation: isNewConvo,
@@ -2022,17 +2044,20 @@ const ResumableAgentController = async (req, res, next, initializeClient, genera
           req?.resolvedConversation?.isTemporary ??
           req?.body?.isTemporary;
         const savePartialMessage = () =>
-          disconnectSnapshots.save(
-            saveMessage,
-            {
-              userId,
-              messageHistoryRevision: req.observedHistory?.revision,
-              isTemporary,
-              expiredAt:
-                req?._agentEventBindingRetention?.expiredAt ?? req?.resolvedConversation?.expiredAt,
-              interfaceConfig: req?.config?.interfaceConfig,
-            },
-            partialMessage,
+          persistEventTurnSnapshot(req, () =>
+            disconnectSnapshots.save(
+              saveMessage,
+              {
+                userId,
+                messageHistoryRevision: req.observedHistory?.revision,
+                isTemporary,
+                expiredAt:
+                  req?._agentEventBindingRetention?.expiredAt ??
+                  req?.resolvedConversation?.expiredAt,
+                interfaceConfig: req?.config?.interfaceConfig,
+              },
+              partialMessage,
+            ),
           );
 
         const savedPartialMessage = tenantId
@@ -2106,12 +2131,13 @@ const ResumableAgentController = async (req, res, next, initializeClient, genera
         parentMessageId: mcpRequestBody.parentMessageId,
       }),
     });
-    if (JSON.stringify(normalizedMCPRequestBody) !== JSON.stringify(mcpRequestBody)) {
-      await GenerationJobManager.updateMetadata(
-        streamId,
-        { mcpRequestBody: normalizedMCPRequestBody },
-        jobCreatedAt,
-      );
+    const initializedMetadata = getInitializedAgentJobMetadata(
+      req,
+      mcpRequestBody,
+      normalizedMCPRequestBody,
+    );
+    if (initializedMetadata) {
+      await GenerationJobManager.updateMetadata(streamId, initializedMetadata, jobCreatedAt);
     }
     if (
       typeof client?.options?.agent?.id === 'string' &&
@@ -2457,6 +2483,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, genera
           userMCPAuthMap: result.userMCPAuthMap,
           responseMessageId: editedResponseMessageId,
           preallocatedUserMessageId,
+          recoveredSteerId,
           preallocatedResponseMessageId,
           progressOptions: {
             res: {
@@ -2823,10 +2850,10 @@ const ResumableAgentController = async (req, res, next, initializeClient, genera
                       interfaceConfig: req?.config?.interfaceConfig,
                     },
                     userMessage,
-                    {
-                      context:
-                        'api/server/controllers/agents/request.js - user message before HITL pause',
-                    },
+                    getTurnSaveMetadata(
+                      req,
+                      'api/server/controllers/agents/request.js - user message before HITL pause',
+                    ),
                   );
                   if (!savedUserMessage) {
                     throw new Error('User message could not be persisted before HITL pause');
@@ -3007,6 +3034,12 @@ const ResumableAgentController = async (req, res, next, initializeClient, genera
               reconciliationError,
             );
           }
+          await settleStoppedTurn(settleTriggeredRun, req, {
+            aborted: job.abortController.signal.aborted,
+            current: () => GenerationJobManager.getJob(streamId),
+            conversationId,
+            jobCreatedAt,
+          });
           /** This controller lost terminal persistence ownership, so it cannot
            * prove the winning Stop/replacement has written the unfinished
            * response yet. Keep the conversation fence closed; a HITL resume
@@ -3060,9 +3093,10 @@ const ResumableAgentController = async (req, res, next, initializeClient, genera
             req,
             reqCtx,
             userMessage,
-            {
-              context: 'api/server/controllers/agents/request.js - resumable user message',
-            },
+            getTurnSaveMetadata(
+              req,
+              'api/server/controllers/agents/request.js - resumable user message',
+            ),
           );
           if (!savedUserMessage) {
             throw new Error('User message could not be persisted before terminal publication');
@@ -3571,7 +3605,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, genera
       const initializationError = initializationFailure
         ? JSON.stringify(initializationFailure)
         : getUserFacingGenerationError(error, req.config, 'Failed to start generation');
-      const persistInitializationError = shouldPersistCodeWorkspaceInitializationError({
+      const persistInitializationError = shouldPersistEventInitializationError(req, {
         streamStarted,
         isNewConversation: isNewConvo,
         failureCode: initializationFailure?.code,

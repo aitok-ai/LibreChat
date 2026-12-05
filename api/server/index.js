@@ -80,11 +80,14 @@ const {
   createSdkFileHost,
   createRequestSanitizer,
   reportEndpointOverrides,
+  getAgentCheckpointer,
+  parseTrustedProxyHops,
 } = require('@librechat/api');
 const { connectDb, indexSync } = require('~/db');
 const {
   updateAccessPermissions,
   sweepOrphanedPreviews,
+  startPlaygroundRecovery,
   markRoleMigration,
   getPartitionRole,
   getRoleByName,
@@ -118,6 +121,7 @@ const { resumeAgentEventDetachedAction } = require('./services/Agents/detachedAc
 const subscriptionRuns = require('./services/Events/reconcile');
 const redeliveries = require('./services/Events/redeliver');
 const renewals = require('./services/Events/renew');
+const tokenHooks = require('./services/Events/tokens').reconciler;
 const { initializeScheduleEngine, recordExpiredScheduleApproval } = require('./services/Schedules');
 const { jwtLogin, ldapLogin, passportLogin } = require('~/strategies');
 const { startExpiredFileSweep } = require('./services/Files/process');
@@ -149,7 +153,7 @@ const { PORT, HOST, ALLOW_SOCIAL_LOGIN, DISABLE_COMPRESSION, TRUST_PROXY } = pro
 // Allow PORT=0 to be used for automatic free port assignment
 const port = isNaN(Number(PORT)) ? 3080 : Number(PORT);
 const host = HOST || 'localhost';
-const trusted_proxy = Number(TRUST_PROXY) || 1; /* trust first proxy by default */
+const trustedProxy = parseTrustedProxyHops(TRUST_PROXY);
 
 const app = express();
 app.locals.codeApiUploadRegistry = createCodeApiUploadRegistry();
@@ -251,7 +255,7 @@ const startServer = async () => {
   });
 
   app.disable('x-powered-by');
-  app.set('trust proxy', trusted_proxy);
+  app.set('trust proxy', trustedProxy);
 
   /* Registered ahead of every route so health checks carry the headers too. */
   const securityHeaders = createSecurityHeaders();
@@ -287,6 +291,13 @@ const startServer = async () => {
   await initializeFavorites(await loadCustomConfig(false, { storageSelection: true }));
   registerShutdownTask('favorites persistence', closeFavorites, { priority: -100 });
   const appConfig = await getAppConfig({ baseOnly: true });
+  registerShutdownTask(
+    'playground history recovery',
+    startPlaygroundRecovery(
+      appConfig?.config?.messages?.playgroundRepairBatchSize,
+      appConfig?.interfaceConfig?.playground,
+    ),
+  );
   /* One ceiling for every idle recovery loop below; each keeps its own default while it is unset. */
   const idleCeilingMs = appConfig?.endpoints?.agents?.eventDriven?.idlePolling?.maxIntervalMs;
   startCodeEnvironmentLifecycleReconciler({ mongoose, idleCeilingMs });
@@ -635,8 +646,11 @@ const startServer = async () => {
           appConfig?.endpoints?.agents?.backgroundTasks?.completionReceiptBatching,
         deadLetterRetentionDays: appConfig?.endpoints?.agents?.eventDriven?.deadLetterRetentionDays,
         idlePolling: appConfig?.endpoints?.agents?.eventDriven?.idlePolling,
+        queuedTurnUnconfirmedAfterMinutes:
+          appConfig?.endpoints?.agents?.eventDriven?.queuedTurnUnconfirmedAfterMinutes,
         idleCeilingMs,
       });
+      await getAgentCheckpointer(appConfig?.endpoints?.agents?.checkpointer);
       const scheduleEngineArmed = (await initializeScheduleEngine({ idleCeilingMs })) != null;
       subscriptionRuns.initialize();
       registerShutdownTask('subscription runs', subscriptionRuns.stop, { priority: 100 });
@@ -644,6 +658,8 @@ const startServer = async () => {
       registerShutdownTask('event redeliveries', redeliveries.stop, { priority: 100 });
       renewals.initialize();
       registerShutdownTask('event token renewals', renewals.stop, { priority: 100 });
+      tokenHooks.initialize();
+      registerShutdownTask('event token connection webhooks', tokenHooks.stop, { priority: 100 });
       await initializeChannelFeedback();
       registerShutdownTask('channel feedback export', stopChannelFeedback, { priority: 100 });
       registerShutdownTask('channel authority cleanup', stopChannelCleanup, { priority: 100 });

@@ -477,6 +477,7 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
           files: req.body.files,
           isTemporary: req.body.isTemporary,
           turnStartedAt: req.turnStartedAt,
+          conversationCreatedAt: req.conversationCreatedAt,
           isScheduledFire: req._isScheduledFire,
           timezone: req.body.timezone,
           checkpointNamespace,
@@ -1678,6 +1679,34 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
       expect(capturedInit.turnStartedAt).toBe(1234);
     });
 
+    it.each([true, false])(
+      'restores the conversation anchor before rebuilding (pinned: %s)',
+      async (pinned) => {
+        const jobAnchor = '2026-03-09T20:00:00.000Z';
+        const storedAnchor = '2026-03-09T20:00:01.000Z';
+        requestConfigOverrides = {
+          endpoints: {
+            agents: { checkpointer: { type: 'mongo' }, promptCache: { stableContext: true } },
+          },
+        };
+        mockGetConvo.mockResolvedValue({
+          conversationId: CONVO_ID,
+          createdAt: new Date(storedAnchor),
+        });
+        mockGenerationJobManager.getJob.mockResolvedValue(
+          makeToolApprovalJob({
+            createdAt: Date.parse('2026-03-10T09:00:00.000Z'),
+            metadata: pinned ? { conversationCreatedAt: jobAnchor } : {},
+          }),
+        );
+
+        const res = await post(approveBody({ conversationCreatedAt: '2000-01-01T00:00:00.000Z' }));
+        expect(res.status).toBe(200);
+        await settled;
+        expect(capturedInit.conversationCreatedAt).toBe(pinned ? jobAnchor : storedAnchor);
+      },
+    );
+
     /**
      * `approvals.resolve` atomically records capability and flips the job to
      * running. Durable-arm reconstruction follows; ioredis queues rather than
@@ -2763,6 +2792,10 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
   });
 
   describe('project context resume fencing', () => {
+    beforeEach(() => {
+      mockGetRoleByName.mockResolvedValue({ name: 'USER', permissions: {} });
+    });
+
     const projectConversation = {
       conversationId: CONVO_ID,
       chatProjectId: 'project-1',
