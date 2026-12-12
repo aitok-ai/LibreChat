@@ -6,6 +6,7 @@ import { useRegisterUserMutation } from 'librechat-data-provider/react-query';
 import { useLocation, useNavigate, useOutletContext, useParams } from 'react-router-dom';
 import {
   ThemeContext,
+  FieldMessage,
   SecretInput,
   Spinner,
   Button,
@@ -16,6 +17,7 @@ import {
 import type { TRegisterUser, TError } from 'librechat-data-provider';
 import type { TLoginLayoutContext } from '~/common';
 import { useLocalize, TranslationKeys } from '~/hooks';
+import { AUTH_EMAIL_MAX_LENGTH } from '~/utils';
 import { ErrorMessage } from './ErrorMessage';
 import LegalConsent from './LegalConsent';
 
@@ -24,7 +26,7 @@ const Registration: React.FC = () => {
   const localize = useLocalize();
   const { userId } = useParams() || '';
   const { theme } = useContext(ThemeContext);
-  const { startupConfig, startupConfigError, isFetching } = useOutletContext<TLoginLayoutContext>();
+  const { startupConfig, startupConfigError } = useOutletContext<TLoginLayoutContext>();
 
   const {
     watch,
@@ -74,15 +76,19 @@ const Registration: React.FC = () => {
     },
   });
 
-  const renderInput = (id: string, label: TranslationKeys, type: string, validation: object) => {
+  const renderInput = (
+    id: 'name' | 'email' | 'username' | 'password' | 'confirm_password',
+    label: TranslationKeys,
+    type: string,
+    validation: object,
+  ) => {
     const fieldLabel = localize(label);
-    const field = register(
-      id as 'name' | 'email' | 'username' | 'password' | 'confirm_password',
-      validation,
-    );
+    const field = register(id, validation);
+    const errorId = `${id}-error`;
+    const fieldError = errors[id]?.message ? String(errors[id]?.message) : undefined;
 
     return (
-      <div className="mb-4">
+      <div className="mb-2">
         <div className="relative">
           {type === 'password' ? (
             <SecretInput
@@ -92,6 +98,7 @@ const Registration: React.FC = () => {
               aria-label={fieldLabel}
               {...field}
               aria-invalid={!!errors[id]}
+              aria-describedby={fieldError ? errorId : undefined}
               variant="floating"
               placeholder=" "
               data-testid={id}
@@ -107,6 +114,7 @@ const Registration: React.FC = () => {
                 aria-label={fieldLabel}
                 {...field}
                 aria-invalid={!!errors[id]}
+                aria-describedby={fieldError ? errorId : undefined}
                 variant="floating"
                 placeholder=" "
                 data-testid={id}
@@ -117,25 +125,16 @@ const Registration: React.FC = () => {
             </>
           )}
         </div>
-        {errors[id] && (
-          <span role="alert" className="text-text-destructive mt-1 text-sm">
-            {String(errors[id]?.message) ?? ''}
-          </span>
-        )}
+        <FieldMessage id={errorId} message={fieldError} className="mt-1" />
       </div>
     );
   };
 
   return (
     <>
-      {errorMessage && (
-        <ErrorMessage>
-          {localize('com_auth_error_create')} {errorMessage}
-        </ErrorMessage>
-      )}
       {registerUser.isSuccess && countdown > 0 && (
         <div
-          className="border-status-success-border bg-status-success-subtle text-text-secondary rounded-md border px-3 py-2 text-sm"
+          className="border-status-success-border bg-status-success-subtle text-text-secondary rounded-md border px-3 py-2 text-sm tabular-nums"
           role="alert"
         >
           {localize(
@@ -147,7 +146,7 @@ const Registration: React.FC = () => {
             localize('com_auth_email_verification_redirecting', { 0: countdown.toString() })}
         </div>
       )}
-      {!startupConfigError && !isFetching && (
+      {!startupConfigError && startupConfig != null && (
         <>
           <form
             className="mt-6"
@@ -188,8 +187,8 @@ const Registration: React.FC = () => {
                 message: localize('com_auth_email_min_length'),
               },
               maxLength: {
-                value: 120,
-                message: localize('com_auth_email_max_length'),
+                value: AUTH_EMAIL_MAX_LENGTH,
+                message: localize('com_auth_email_max_length_limit', { 0: AUTH_EMAIL_MAX_LENGTH }),
               },
               pattern: {
                 value: /\S+@\S+\.\S+/,
@@ -249,6 +248,12 @@ const Registration: React.FC = () => {
                 created; the auth layout drops its footer bar in exchange. */}
             <LegalConsent startupConfig={startupConfig} />
           </form>
+
+          {errorMessage && (
+            <ErrorMessage data-testid="registration-error" className="mt-4">
+              {localize('com_auth_error_create')} {errorMessage}
+            </ErrorMessage>
+          )}
 
           <p className="text-text-secondary my-4 text-center text-sm font-light">
             {localize('com_auth_already_have_account')}{' '}

@@ -83,6 +83,7 @@ export function createUserMethods(
   /** Users' display names (name, else username) by id; an id that is not a user is left out. */
   getUserNames: (ids: string[]) => Promise<Map<string, string>>;
   countUsers: (filter?: FilterQuery<IUser>) => Promise<number>;
+  countUsersForBootstrap: () => Promise<number>;
   createUser: (
     data: CreateUserRequest,
     balanceConfig?: BalanceConfig,
@@ -316,6 +317,11 @@ export function createUserMethods(
     return await User.countDocuments(filter);
   }
 
+  /** Read from the writer so a replica lag cannot recreate the first-user window. */
+  async function countUsersForBootstrap(): Promise<number> {
+    return await mongoose.models.User.countDocuments({}).read('primary');
+  }
+
   /**
    * Initializes a new user's start balance, with auto-refill settings when complete. The write is
    * insert-only, so it never replaces a balance that already exists or the activity recorded on it.
@@ -389,8 +395,28 @@ export function createUserMethods(
       delete userData.expiresAt;
     }
 
+    const referrer = data.refBy
+      ? await User.findById(data.refBy).select('_id name username').lean<IUser>()
+      : null;
+    if (referrer) {
+      userData.following = {
+        ...userData.following,
+        [String(referrer._id)]: { name: referrer.name, username: referrer.username },
+      };
+    }
     const user = await User.create(userData);
     await creditStartBalance(user._id, balanceConfig);
+    if (referrer) {
+      await User.updateOne(
+        { _id: referrer._id },
+        {
+          $push: { referrals: user._id },
+          $inc: { numOfReferrals: 1 },
+          $set: { [`followers.${user._id}`]: { name: user.name, username: user.username } },
+        },
+      );
+      await invalidateAuthUserDocCache(String(referrer._id));
+    }
 
     if (returnUser) {
       return user.toObject() as Partial<IUser>;
@@ -1275,6 +1301,7 @@ export function createUserMethods(
     findUsers,
     findOwnerContactUsers,
     countUsers,
+    countUsersForBootstrap,
     createUser,
     createUserIfAbsent,
     updateUser,

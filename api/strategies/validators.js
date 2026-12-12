@@ -50,6 +50,7 @@ const registerSchema = z
       .optional()
       .nullable(),
     email: z.string().email(),
+    refBy: z.union([z.literal(''), z.string().regex(/^[a-fA-F0-9]{24}$/)]).optional(),
     password: z
       .string()
       .min(MIN_PASSWORD_LENGTH)

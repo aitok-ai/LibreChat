@@ -3,6 +3,18 @@ const { errorsToString } = require('librechat-data-provider');
 const { loginSchema, registerSchema } = require('./validators');
 
 describe('Zod Schemas', () => {
+  it('retains a valid referral id and rejects malformed referral ids', () => {
+    const input = {
+      name: 'Referred User',
+      email: 'referred@example.com',
+      password: 'Password123!',
+      confirm_password: 'Password123!',
+      refBy: '507f1f77bcf86cd799439011',
+    };
+    expect(registerSchema.parse(input).refBy).toBe(input.refBy);
+    expect(registerSchema.safeParse({ ...input, refBy: '' }).success).toBe(true);
+    expect(registerSchema.safeParse({ ...input, refBy: 'invalid' }).success).toBe(false);
+  });
   describe('loginSchema', () => {
     it('should validate a correct login object', () => {
       const result = loginSchema.safeParse({

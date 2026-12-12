@@ -3,16 +3,17 @@ import { useStore, useSetAtom } from 'jotai';
 import { useNavigate } from 'react-router-dom';
 import { useToastContext } from '@librechat/client';
 import { useQueryClient } from '@tanstack/react-query';
-import { QueryKeys, dataService, isAssistantsEndpoint } from 'librechat-data-provider';
+import { QueryKeys, isRetiredEndpoint } from 'librechat-data-provider';
 import { sideChatAtom, sideChatBesideAtom, sideChatRequestAtom } from '@librechat/chat/react';
+import type { TConversation } from 'librechat-data-provider';
 import type { MouseEvent, MutableRefObject } from 'react';
-import type { TMessage } from 'librechat-data-provider';
 import {
   useDeleteConversationMutation,
   useArchiveConvoMutation,
   usePinConversationMutation,
   useMarkConversationUnreadMutation,
 } from '~/data-provider';
+import { applyDraftApproval, fetchConversationRecord } from '~/utils/draftApproval';
 import useOpenConversationId from '~/hooks/Conversations/useOpenConversationId';
 import { runPlaygroundAction } from '~/components/Chat/Playground/state';
 import { useChatContext, useLiveAnnouncer } from '~/Providers';
@@ -108,16 +109,9 @@ function ConvoMenuController({
       if (!convoId) {
         return;
       }
-      const messages = queryClient.getQueryData<TMessage[]>([QueryKeys.messages, convoId]);
-      const thread_id = messages?.[messages.length - 1]?.thread_id;
-      const endpoint = messages?.[messages.length - 1]?.endpoint;
-      run(
-        () =>
-          deleteMutation.mutate({ conversationId: convoId, thread_id, endpoint, source: 'button' }),
-        convoId,
-      );
+      run(() => deleteMutation.mutate({ conversationId: convoId, source: 'button' }), convoId);
     },
-    [conversationId, deleteMutation, queryClient, run],
+    [conversationId, deleteMutation, run],
   );
 
   const archive = useCallback(
@@ -260,16 +254,20 @@ function ConvoMenuController({
         store.set(sideChatRequestAtom, null);
       }
     };
+    const key = [QueryKeys.conversation, convoId];
     queryClient
-      .fetchQuery([QueryKeys.conversation, convoId], () => dataService.getConversationById(convoId))
+      .fetchQuery(key, (request) => fetchConversationRecord(queryClient, convoId, request))
       .then(
         (conversation) => {
           if (!wanted()) {
             settle();
             return;
           }
-          /** Assistants conversations run over their own routes, which a side chat does not drive. */
-          if (conversation == null || isAssistantsEndpoint(conversation.endpoint)) {
+          if (
+            conversation == null ||
+            isRetiredEndpoint(conversation.endpoint) ||
+            isRetiredEndpoint(conversation.endpointType)
+          ) {
             settle();
             refuse(localize('com_ui_side_chat_unsupported'));
             return;
@@ -277,8 +275,15 @@ function ConvoMenuController({
           const open = () => {
             const stillWanted = wanted();
             settle();
-            if (stillWanted) {
-              setSideChat({ conversation });
+            if (!stillWanted) return;
+            // A newer detail may have landed while the drawer was closing.
+            const record = queryClient.getQueryData<TConversation | null>(key);
+            if (
+              record?.conversationId === convoId &&
+              !isRetiredEndpoint(record.endpoint) &&
+              !isRetiredEndpoint(record.endpointType)
+            ) {
+              setSideChat({ conversation: applyDraftApproval(queryClient, record) });
             }
           };
           /**

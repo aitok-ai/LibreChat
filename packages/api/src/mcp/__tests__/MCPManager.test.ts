@@ -1,4 +1,5 @@
 import { Keyv } from 'keyv';
+import { RE2JS } from 're2js';
 import { EventEmitter } from 'events';
 import { logger } from '@librechat/data-schemas';
 import {
@@ -5879,7 +5880,7 @@ describe('MCPManager', () => {
         toolFilter: { include: ['allowed_app_tool'] },
       };
       const appConnection = {
-        ...connection(request),
+        ...connection(request, [{ name: 'blocked_app_tool', _meta: {} }]),
         toolFilter: filteredConfig.toolFilter,
       } as unknown as MCPConnection;
       const manager = await createAppManager(newMCPServersConfig());
@@ -5894,6 +5895,33 @@ describe('MCPManager', () => {
       ).rejects.toThrow(/Tool "blocked_app_tool" is not available on server "srv"/);
 
       expect(request).not.toHaveBeenCalled();
+    });
+
+    it('rejects an unknown app tool before applying regex filters', async () => {
+      const request = jest.fn();
+      const filteredConfig: t.ParsedServerConfig = {
+        source: 'yaml',
+        type: 'sse',
+        url: 'https://example.com/mcp',
+        toolFilter: { include: [{ regex: '.*Jira.*' }] },
+      };
+      const manager = await createAppManager(newMCPServersConfig());
+      jest.spyOn(manager, 'getConnection').mockResolvedValue(connection(request));
+      const match = jest.spyOn(RE2JS.prototype, 'test');
+      try {
+        await expect(
+          manager.appToolCall({
+            ...context('srv', filteredConfig),
+            toolName: 'unknown_tool',
+            toolArguments: {},
+          }),
+        ).rejects.toMatchObject({ code: ErrorCode.InvalidRequest });
+
+        expect(match).not.toHaveBeenCalled();
+        expect(request).not.toHaveBeenCalled();
+      } finally {
+        match.mockRestore();
+      }
     });
 
     it('uses the shared OAuth recovery owner and retries an App operation once', async () => {
@@ -8971,6 +8999,40 @@ describe('MCPManager', () => {
       expect(runtime.serverDefinition).toBe(runtimeUrlConfig);
       expect(getMCPToolApprovalAuthKind(runtime.serverDefinition)).toBeUndefined();
       expect(getMCPToolApprovalAuthKind(runtime.serverConfig)).toBe('oauth');
+    });
+
+    it('should not classify an obo server with runtime URL placeholders as interactive OAuth', async () => {
+      const oboConfig: t.ParsedServerConfig = {
+        type: 'streamable-http',
+        url: 'https://api.example.com/users/{{LIBRECHAT_USER_ID}}/mcp',
+        source: 'yaml',
+        obo: { scopes: 'api://mcp-server-id/Mcp.Tools.ReadWrite' },
+      };
+      mockAppConnections({
+        has: jest.fn().mockResolvedValue(false),
+      });
+      (mockRegistryInstance.getServerConfig as jest.Mock).mockResolvedValue(oboConfig);
+      mockProcessMCPEnv.mockImplementation(({ options, user }) => ({
+        ...options,
+        ...('url' in options && {
+          url: options.url?.replace('{{LIBRECHAT_USER_ID}}', user?.id ?? ''),
+        }),
+      }));
+      mockDetectOAuthRequirement.mockResolvedValue({
+        requiresOAuth: true,
+        method: 'protected-resource-metadata',
+      });
+      (MCPConnectionFactory.create as jest.Mock).mockResolvedValue(mockConnection);
+
+      const manager = await MCPManager.createInstance(newMCPServersConfig());
+      await manager.getUserConnection({
+        serverName,
+        user: mockUser,
+        flowManager: mockFlowManager as unknown as t.UserMCPConnectionOptions['flowManager'],
+      });
+
+      const runtime = (MCPConnectionFactory.create as jest.Mock).mock.calls[0][0];
+      expect(runtime.serverConfig.requiresOAuth).not.toBe(true);
     });
 
     it('should reject disallowed runtime URLs before OAuth detection probes them', async () => {

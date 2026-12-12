@@ -71,6 +71,39 @@ afterEach(() => {
   restoreAuthUserCacheEnv();
 });
 
+describe('registration referrals', () => {
+  it('keeps the referrer, following relation and referral count when creating a user', async () => {
+    const referrer = await User.create({
+      email: 'referrer@example.com',
+      name: 'Referrer',
+      username: 'referrer',
+    });
+    const created = await methods.createUser(
+      {
+        email: 'referred@example.com',
+        name: 'Referred',
+        username: 'referred',
+        refBy: String(referrer._id),
+      },
+      undefined,
+      true,
+      true,
+    );
+    const user = await User.findOne({ email: 'referred@example.com' }).lean();
+    const owner = await User.findById(referrer._id).lean();
+    expect(user?.refBy).toBe(String(referrer._id));
+    expect(user?.following).toEqual({
+      [String(referrer._id)]: { name: 'Referrer', username: 'referrer' },
+    });
+    expect(owner?.referrals?.map(String)).toEqual([String(user?._id)]);
+    expect(owner?.numOfReferrals).toBe(1);
+    expect(owner?.followers).toEqual({
+      [String(user?._id)]: { name: 'Referred', username: 'referred' },
+    });
+    expect(created).toHaveProperty('_id');
+  });
+});
+
 describe('provider name sync', () => {
   it('syncs legacy names and preserves a later choice across concurrent identity writes', async () => {
     const user = await User.create({ email: 'name@example.com', provider: 'saml' });

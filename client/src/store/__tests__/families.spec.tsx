@@ -1,7 +1,7 @@
 /* eslint-disable i18next/no-literal-string */
 import React, { useRef } from 'react';
-import { RecoilRoot, useRecoilState } from 'recoil';
 import { Constants } from 'librechat-data-provider';
+import { RecoilRoot, snapshot_UNSTABLE, useRecoilState } from 'recoil';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import {
   useNavigate,
@@ -11,6 +11,28 @@ import {
 } from 'react-router-dom';
 import type { TConversation } from 'librechat-data-provider';
 import families from '../families';
+
+it('preserves video defaults and keeps video mode isolated by conversation', () => {
+  const snapshot = snapshot_UNSTABLE();
+  expect(snapshot.getLoadable(families.videoModeByConvoId('first')).valueOrThrow()).toBe(false);
+  expect(snapshot.getLoadable(families.videoTemplateByConvoId('first')).valueOrThrow()).toBe(
+    'talking_head',
+  );
+  expect(snapshot.getLoadable(families.videoPresetByConvoId('first')).valueOrThrow()).toBe(
+    'douyin',
+  );
+  expect(snapshot.getLoadable(families.videoJobUIStateByConvoId('first')).valueOrThrow()).toEqual({
+    jobId: null,
+    streamId: null,
+    step: null,
+    stepStatus: null,
+    error: null,
+  });
+  const enabled = snapshot.map(({ set }) => set(families.videoModeByConvoId('first'), true));
+  expect(enabled.getLoadable(families.videoModeByConvoId('first')).valueOrThrow()).toBe(true);
+  expect(enabled.getLoadable(families.videoModeByConvoId('second')).valueOrThrow()).toBe(false);
+  expect(snapshot.getLoadable(families.textByIndex(0)).valueOrThrow()).toBe('');
+});
 
 const draftConvo = (overrides: Partial<TConversation> = {}): TConversation =>
   ({

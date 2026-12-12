@@ -139,6 +139,7 @@ jest.mock('librechat-data-provider/react-query', () => ({
 }));
 
 jest.mock('~/utils', () => ({
+  cn: jest.requireActual('~/utils/cn').default,
   createProviderOption: jest.fn((provider: string) => ({ value: provider, label: provider })),
   getAvailableAgentSelection: jest.requireActual('~/utils/agentModelSelection')
     .getAvailableAgentSelection,
@@ -290,6 +291,10 @@ jest.mock('./Version/VersionPanel', () => ({
 jest.mock('./Page/Back', () => ({
   __esModule: true,
   default: () => <div data-testid="agent-back" />,
+}));
+jest.mock('./Page/Leaving', () => ({
+  __esModule: true,
+  default: () => null,
 }));
 
 // Mock react-hook-form to capture form submission
@@ -526,6 +531,7 @@ describe('AgentPanel - Update Agent Toast Messages', () => {
         );
         if (visible)
           expect(mockChannelsProps).toEqual({
+            discord: false,
             agentId: 'agent-123',
             userId: 'user-123',
             tenantId: undefined,
@@ -646,13 +652,11 @@ describe('AgentPanel - Update Agent Toast Messages', () => {
         endpointsConfig: {
           openAI: {},
           anthropic: {},
-          assistants: {},
-          azureAssistants: {},
           agents: {},
           blocked: {},
         },
         agentsConfig: {
-          allowedProviders: ['openAI', 'anthropic', 'assistants', 'azureAssistants', 'agents'],
+          allowedProviders: ['openAI', 'anthropic', 'agents'],
         },
       };
       render(<AgentPanel />, { wrapper: createWrapper() });
@@ -875,7 +879,7 @@ describe('AgentPanel - Update Agent Toast Messages', () => {
 
       await waitFor(() => {
         expect(mockShowToast).toHaveBeenCalledWith({
-          message: 'com_assistants_update_success_name',
+          message: 'com_agents_update_success_name',
           status: undefined,
         });
       });
@@ -912,7 +916,7 @@ describe('AgentPanel - Update Agent Toast Messages', () => {
 
       await waitFor(() => {
         expect(mockShowToast).toHaveBeenCalledWith({
-          message: 'com_assistants_update_success_name',
+          message: 'com_agents_update_success_name',
           status: undefined,
         });
       });
@@ -972,7 +976,7 @@ describe('AgentPanel - Update Agent Toast Messages', () => {
 
       await waitFor(() => {
         expect(mockShowToast).toHaveBeenCalledWith({
-          message: 'com_assistants_update_success_name',
+          message: 'com_agents_update_success_name',
           status: undefined,
         });
       });
@@ -993,7 +997,7 @@ describe('AgentPanel - Update Agent Toast Messages', () => {
 
       await waitFor(() => {
         expect(mockShowToast).toHaveBeenCalledWith({
-          message: 'com_assistants_update_success_name',
+          message: 'com_agents_update_success_name',
           status: undefined,
         });
       });
@@ -1014,7 +1018,7 @@ describe('AgentPanel - Update Agent Toast Messages', () => {
 
       await waitFor(() => {
         expect(mockShowToast).toHaveBeenCalledWith({
-          message: 'com_assistants_update_success_name',
+          message: 'com_agents_update_success_name',
           status: undefined,
         });
       });

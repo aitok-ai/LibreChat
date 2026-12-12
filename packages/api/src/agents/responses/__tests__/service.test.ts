@@ -716,6 +716,7 @@ describe('convertInputToMessages', () => {
         content: [
           {
             type: 'tool_call',
+            responseItemId: 'fc_1',
             tool_call: {
               id: 'call_abc',
               name: 'get_weather',
@@ -754,8 +755,21 @@ describe('convertInputToMessages', () => {
     const result = convertInputToMessages(input);
     expect(result).toHaveLength(1);
     expect(result[0].content).toEqual([
-      { type: 'tool_call', tool_call: { id: 'call_a', name: 'first', args: '{}', output: 'a' } },
-      { type: 'tool_call', tool_call: { id: 'call_b', name: 'second', args: '{}', output: 'b' } },
+      {
+        type: 'tool_call',
+        responseItemId: 'fc_1',
+        tool_call: { id: 'call_a', name: 'first', args: '{}', output: 'a' },
+      },
+      {
+        type: 'tool_call',
+        responseItemId: 'fc_2',
+        tool_call: {
+          id: 'call_b',
+          name: 'second',
+          args: '{}',
+          output: 'b',
+        },
+      },
     ]);
   });
 
@@ -858,6 +872,42 @@ describe('tool call argument attribution', () => {
 
     expect(aggregator.toolCalls.get('toolu_lookup')?.arguments).toBe('{"database":"default"}');
     expect(aggregator.toolCalls.get('toolu_submit')?.arguments).toBe('{"sql":"SELECT 1"}');
+  });
+
+  it('records a call that only a delta opens and completes its arguments from the finished message', () => {
+    const aggregator = createResponseAggregator();
+    const handlers = createAggregatorEventHandlers(aggregator);
+
+    handlers.on_run_step.handle('on_run_step', {
+      id: 'step_1',
+      stepDetails: { type: 'tool_calls', tool_calls: [{ id: 'call_a', name: 'submit_sql' }] },
+    });
+    /* A later call of the batch has no run step of its own; its continuation lands on a step the
+       resolver has never seen. */
+    handlers.on_run_step_delta.handle('on_run_step_delta', {
+      id: 'step_2',
+      delta: {
+        type: 'tool_calls',
+        tool_calls: [{ id: 'call_b', name: 'submit_sql', index: 1, args: '{"sql": ' }],
+      },
+    });
+    handlers.on_run_step_delta.handle('on_run_step_delta', {
+      id: 'step_3',
+      delta: { type: 'tool_calls', tool_calls: [{ index: 1, args: '"SELECT 2"}' }] },
+    });
+    handlers.on_chat_model_end.handle('on_chat_model_end', {
+      output: {
+        tool_calls: [
+          { id: 'call_a', args: { sql: 'SELECT 1' } },
+          { id: 'call_b', args: { sql: 'SELECT 2' } },
+        ],
+      },
+    });
+
+    expect([...aggregator.toolCalls.values()]).toEqual([
+      { id: 'call_a', name: 'submit_sql', arguments: '{"sql":"SELECT 1"}' },
+      { id: 'call_b', name: 'submit_sql', arguments: '{"sql":"SELECT 2"}' },
+    ]);
   });
 
   it('separates two calls made in one step under provider content-block indexes', () => {
@@ -1101,6 +1151,7 @@ describe('content-array function_call_output', () => {
         content: [
           {
             type: 'tool_call',
+            responseItemId: call.id,
             tool_call: {
               id: call.call_id,
               name: call.name,
@@ -1150,9 +1201,11 @@ describe('content-array function_call_output', () => {
         expect.objectContaining({ source: 'file', field: 'name', text: 'report.pdf' }),
       ]),
     );
-    expect(fileFragments([{ type: 'message', role: 'user', content: parts } as InputItem])).toEqual(
-      toolOutput,
-    );
+    for (const type of ['message', undefined] as const) {
+      expect(fileFragments([{ type, role: 'user', content: parts } as InputItem])).toEqual(
+        toolOutput,
+      );
+    }
     expect(
       extractResponseInputFileContent(
         inputFor([{ type: 'input_image', image_url: 'data:image/png;base64,AA==' }]),
@@ -1190,6 +1243,7 @@ describe('client tool continuation replay', () => {
         content: [
           {
             type: 'tool_call',
+            responseItemId: 'fc_1',
             tool_call: {
               id: CALL_ID,
               name: TOOL_NAME,

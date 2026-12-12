@@ -1,6 +1,8 @@
 import { logger } from '@librechat/data-schemas';
 import type { Server } from 'http';
 
+/** Container stop grace must exceed this: see `terminationGracePeriodSeconds` in the Helm chart's
+ *  values.yaml and `stop_grace_period` on the API service in the Compose files. */
 const SHUTDOWN_TIMEOUT_MS = 60_000;
 const SIGNALS: NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGQUIT', 'SIGHUP'];
 
@@ -151,13 +153,6 @@ async function runShutdownTasks(phase: ShutdownPhase): Promise<boolean> {
     }
   }
   return failed;
-}
-
-function clearForceExitTimer(): void {
-  if (forceExitTimer) {
-    clearTimeout(forceExitTimer);
-    forceExitTimer = null;
-  }
 }
 
 function clearForceExitTimer(): void {

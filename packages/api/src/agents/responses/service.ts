@@ -4,6 +4,7 @@
  * Core service for processing Open Responses API requests.
  * Handles input conversion, message formatting, and request validation.
  */
+import { createHash } from 'node:crypto';
 import {
   ContentTypes,
   isCodeEnvironmentMode,
@@ -95,33 +96,6 @@ function completedRunStepTool(
     output: call.output,
     ...('args' in call && typeof call.args === 'string' ? { args: call.args } : {}),
   };
-}
-
-function accumulateResponseUsage(
-  target: ResponseUsageAccumulator,
-  usage: ModelUsageMetadata,
-): void {
-  target.inputTokens += usage.input_tokens ?? 0;
-  target.outputTokens += usage.output_tokens ?? 0;
-  target.cachedTokens +=
-    (usage.input_token_details?.cache_read ?? 0) + (usage.cache_read_input_tokens ?? 0);
-}
-
-interface ResponseUsageAccumulator {
-  inputTokens: number;
-  outputTokens: number;
-  cachedTokens: number;
-}
-
-interface ModelUsageMetadata {
-  input_tokens?: number;
-  output_tokens?: number;
-  input_token_details?: {
-    cache_creation?: number;
-    cache_read?: number;
-  };
-  cache_creation_input_tokens?: number;
-  cache_read_input_tokens?: number;
 }
 
 function accumulateResponseUsage(
@@ -392,6 +366,7 @@ export interface InternalContentPart {
 /** A replayed tool exchange, in the content-part shape LibreChat persists. */
 export interface InternalToolCallPart {
   type: ContentTypes.TOOL_CALL;
+  responseItemId?: string;
   tool_call: {
     id: string;
     name: string;
@@ -418,11 +393,24 @@ export type InternalMessage = {
   clientToolOrigin?: { responseId: string; callIds: string[] };
 };
 
-/**
- * Convert Open Responses input to internal message format.
- * Handles both string input and array of items.
- */
-export function convertInputToMessages(input: string | InputItem[]): InternalMessage[] {
+function isInputMessage(
+  item: InputItem | null | undefined,
+): item is Extract<InputItem, { role: string }> {
+  if (item?.type === 'message') return true;
+  if (item == null || item.type !== undefined || !('role' in item)) return false;
+  return (
+    item.role === 'user' ||
+    item.role === 'assistant' ||
+    item.role === 'system' ||
+    item.role === 'developer'
+  );
+}
+
+/** Version 1 is retained for terminal receipts prepared before role-only input was supported. */
+export function convertInputToMessages(
+  input: string | InputItem[],
+  version: 1 | 2 = 2,
+): InternalMessage[] {
   // Simple string input becomes a user message
   if (typeof input === 'string') {
     return [{ role: 'user', content: input }];
@@ -448,12 +436,8 @@ export function convertInputToMessages(input: string | InputItem[]): InternalMes
       pendingToolCallMessage = null;
     }
 
-    if (item.type === 'message') {
-      const messageItem = item as {
-        type: 'message';
-        role: string;
-        content: string | (InputContent | ModelContent)[];
-      };
+    if (isInputMessage(item) && (version === 2 || item.type === 'message')) {
+      const messageItem = item;
 
       let content: InternalMessage['content'];
 
@@ -509,6 +493,11 @@ export function convertInputToMessages(input: string | InputItem[]): InternalMes
       }
       const part: InternalToolCallPart = {
         type: ContentTypes.TOOL_CALL,
+        ...(version === 2 && {
+          responseItemId: isNonEmptyString(fcItem.id)
+            ? fcItem.id
+            : `fc_${createHash('sha256').update(fcItem.call_id).digest('hex').slice(0, 32)}`,
+        }),
         tool_call: {
           id: fcItem.call_id,
           name: fcItem.name,
@@ -576,8 +565,8 @@ export function extractResponseInputFileContent(
   }
   for (const item of input) {
     let parts: unknown;
-    if (item?.type === 'message') {
-      parts = (item as { content?: unknown }).content;
+    if (isInputMessage(item)) {
+      parts = item.content;
     } else if (item?.type === 'function_call_output') {
       parts = (item as { output?: unknown }).output;
     }
@@ -702,9 +691,13 @@ interface StreamState {
   clientToolCalls: Set<string>;
 }
 
-/** One streamed argument fragment, as the agents SDK forwards LangChain tool call chunks. */
+/**
+ * One streamed fragment, as the agents SDK forwards LangChain tool call chunks. The chunk that
+ * opens a call carries its `id` and `name`; the ones that continue it carry only arguments.
+ */
 interface ToolCallChunk {
   id?: string;
+  name?: string;
   index?: number;
   args?: string;
 }
@@ -735,9 +728,54 @@ function completedToolCallArguments(data: unknown): Array<{ id: string; args: st
   return resolved;
 }
 
+/**
+ * Whether streamed argument text is a whole JSON value. A provider's own fragments are kept when
+ * they are; text that is not was cut short, because its continuation chunks never reached a call
+ * the run knew, and the completed message has to supply it.
+ */
+function isCompleteJson(text: string): boolean {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 interface ToolCallChunkResolver {
   registerStep: (stepId: string, callIds: string[]) => void;
-  resolve: (stepId: string, chunk: ToolCallChunk) => string | undefined;
+  resolve: (stepId: string, chunk: ToolCallChunk, invocation?: string) => string | undefined;
+}
+
+/**
+ * The model call a streamed chunk came from, read from the metadata the SDK dispatches it with.
+ *
+ * Once a tool call is marked as invoked the SDK starts a new run step partway through the model
+ * call, so the step cannot say which call an index-only chunk continues; the graph node and step
+ * that issued the model call still can.
+ */
+function invocationScope(metadata: unknown): string | undefined {
+  const meta = metadata as
+    | {
+        run_id?: unknown;
+        thread_id?: unknown;
+        langgraph_node?: unknown;
+        langgraph_step?: unknown;
+        langgraph_checkpoint_ns?: unknown;
+        checkpoint_ns?: unknown;
+      }
+    | null
+    | undefined;
+  if (typeof meta?.langgraph_node !== 'string' || typeof meta.langgraph_step !== 'number') {
+    return undefined;
+  }
+  return JSON.stringify([
+    meta.run_id ?? '',
+    meta.thread_id ?? '',
+    meta.langgraph_node,
+    meta.langgraph_step,
+    meta.langgraph_checkpoint_ns ?? meta.checkpoint_ns ?? '',
+  ]);
 }
 
 /**
@@ -747,33 +785,42 @@ interface ToolCallChunkResolver {
  * blocks consume values, and the numbering restarts on every step. It is therefore not an offset
  * into the run's tool calls, and using it as one appends arguments to the wrong call as soon as a
  * run makes more than one. Chunks are matched by id, falling back to the index recorded alongside
- * that id within the same step, and finally to a step that holds exactly one call.
+ * that id within the same step, then within the same model call when the SDK has moved the chunk
+ * to a new step, and finally to a step that holds exactly one call.
  */
 function createToolCallChunkResolver(): ToolCallChunkResolver {
   const indexToCallId = new Map<string, Map<number, string>>();
+  const invocationIndexToCallId = new Map<string, Map<number, string>>();
   const stepCallIds = new Map<string, string[]>();
+  const indexes = (scopes: Map<string, Map<number, string>>, key: string): Map<number, string> => {
+    let byIndex = scopes.get(key);
+    if (!byIndex) {
+      byIndex = new Map<number, string>();
+      scopes.set(key, byIndex);
+    }
+    return byIndex;
+  };
 
   return {
     registerStep: (stepId: string, callIds: string[]): void => {
       stepCallIds.set(stepId, callIds);
     },
 
-    resolve: (stepId: string, chunk: ToolCallChunk): string | undefined => {
-      let byIndex = indexToCallId.get(stepId);
-      if (!byIndex) {
-        byIndex = new Map<number, string>();
-        indexToCallId.set(stepId, byIndex);
-      }
+    resolve: (stepId: string, chunk: ToolCallChunk, invocation?: string): string | undefined => {
+      const byIndex = indexes(indexToCallId, stepId);
+      const byInvocation =
+        invocation === undefined ? undefined : indexes(invocationIndexToCallId, invocation);
 
       if (chunk.id != null && chunk.id !== '') {
         if (chunk.index != null) {
           byIndex.set(chunk.index, chunk.id);
+          byInvocation?.set(chunk.index, chunk.id);
         }
         return chunk.id;
       }
 
       if (chunk.index != null) {
-        const mapped = byIndex.get(chunk.index);
+        const mapped = byIndex.get(chunk.index) ?? byInvocation?.get(chunk.index);
         if (mapped != null) {
           return mapped;
         }
@@ -974,6 +1021,34 @@ export function createResponsesEventHandlers(config: StreamHandlerConfig): {
     }
   };
 
+  /**
+   * Opens the `function_call` item for a call the model has announced.
+   *
+   * A run step announces a call, and so does the delta that opens one: once a
+   * caller-executed call is marked as invoked, the SDK starts a new step for the
+   * rest of the turn and every later call arrives as a delta alone.
+   */
+  const announceToolCall = (callId: string, name: string, agentId: string | undefined): void => {
+    const isClientTool = config.clientToolNames?.has(name) === true;
+    if (resolveMcpServerName && !isClientTool && name) {
+      const serverName = resolveMcpServerName(name, agentId);
+      if (serverName) {
+        config.tracker.mcpServerNames?.set(callId, serverName);
+      }
+    }
+
+    if (!state.activeToolCalls.has(callId)) {
+      state.activeToolCalls.add(callId);
+      /* Recorded at announcement, while the name is in hand: the
+         terminating events are emitted much later, from finalization,
+         where only the call id is available. */
+      if (isClientTool) {
+        state.clientToolCalls.add(callId);
+      }
+      emitFunctionCallItemAdded(config, callId, name);
+    }
+  };
+
   const handlers = {
     /**
      * Handle text message deltas
@@ -1035,31 +1110,13 @@ export function createResponsesEventHandlers(config: StreamHandlerConfig): {
           const stepCallIds: string[] = [];
           for (const tc of stepDetails.tool_calls) {
             const callId = tc.id ?? '';
-            const name = tc.name ?? '';
 
             if (!callId) {
               continue;
             }
 
-            const isClientTool = config.clientToolNames?.has(name) === true;
-            if (resolveMcpServerName && !isClientTool && name) {
-              const serverName = resolveMcpServerName(name, agentId);
-              if (serverName) {
-                config.tracker.mcpServerNames?.set(callId, serverName);
-              }
-            }
-
             stepCallIds.push(callId);
-            if (!state.activeToolCalls.has(callId)) {
-              state.activeToolCalls.add(callId);
-              /* Recorded at announcement, while the name is in hand: the
-                 terminating events are emitted much later, from finalization,
-                 where only the call id is available. */
-              if (isClientTool) {
-                state.clientToolCalls.add(callId);
-              }
-              emitFunctionCallItemAdded(config, callId, name);
-            }
+            announceToolCall(callId, tc.name ?? '', agentId);
           }
           chunkResolver.registerStep(stepData?.id ?? '', stepCallIds);
         }
@@ -1070,7 +1127,7 @@ export function createResponsesEventHandlers(config: StreamHandlerConfig): {
      * Handle run step delta (tool call argument streaming)
      */
     on_run_step_delta: {
-      handle: (_event: string, data: unknown): void => {
+      handle: (_event: string, data: unknown, metadata?: unknown): void => {
         const deltaData = data as {
           id?: string;
           delta?: { type: string; tool_calls?: ToolCallChunk[] };
@@ -1078,9 +1135,19 @@ export function createResponsesEventHandlers(config: StreamHandlerConfig): {
         const delta = deltaData?.delta;
 
         if (delta?.type === 'tool_calls' && delta.tool_calls) {
+          const invocation = invocationScope(metadata);
           for (const tc of delta.tool_calls) {
+            /* A call after the first of a streamed batch can be opened by this chunk alone. */
+            if (tc.id && tc.name && !state.activeToolCalls.has(tc.id)) {
+              closeOpenStreams();
+              announceToolCall(
+                tc.id,
+                tc.name,
+                resolveMcpServerName ? resolveStepAgentId(metadata) : undefined,
+              );
+            }
             // Resolved before the empty-args check so an id-bearing opening chunk is recorded.
-            const callId = chunkResolver.resolve(deltaData?.id ?? '', tc);
+            const callId = chunkResolver.resolve(deltaData?.id ?? '', tc, invocation);
             const args = typeof tc.args === 'string' ? tc.args : '';
             if (!args || !callId || state.completedToolCalls.has(callId)) {
               continue;
@@ -1136,8 +1203,17 @@ export function createResponsesEventHandlers(config: StreamHandlerConfig): {
           // An early handoff mark changes the SDK's step key. If a later
           // index-only chunk lands on that new step, recover just the missing
           // suffix without duplicating fragments already sent over SSE.
-          if (args.startsWith(streamed) && args.length > streamed.length) {
-            emitFunctionCallArgumentsDelta(config, id, args.slice(streamed.length));
+          if (args.startsWith(streamed)) {
+            if (args.length > streamed.length) {
+              emitFunctionCallArgumentsDelta(config, id, args.slice(streamed.length));
+            }
+          } else if (!isCompleteJson(streamed)) {
+            // The provider formatted its fragments differently from the finished message, so the
+            // suffix cannot be told apart. A delta cannot be taken back; the terminating events
+            // and the item carry the finished arguments instead.
+            config.tracker.accumulatedArguments.set(id, args);
+            const item = config.tracker.functionCalls.get(id);
+            if (item) item.arguments = args;
           }
           if (state.clientToolCalls.has(id)) {
             (modelEndedClientCalls ??= new Set()).add(id);
@@ -1413,6 +1489,28 @@ export function createAggregatorEventHandlers(
     return options?.defaultAgentId;
   };
 
+  /** Records a call the model has announced, from a run step or from the delta that opens it. */
+  const announceToolCall = (
+    callId: string,
+    name: string,
+    agentId: string | undefined,
+    args?: unknown,
+  ): void => {
+    if (resolveMcpServerName && options?.clientToolNames?.has(name) !== true && name) {
+      const serverName = resolveMcpServerName(name, agentId);
+      if (serverName) {
+        aggregator.mcpServerNames?.set(callId, serverName);
+      }
+    }
+
+    if (!activeToolCalls.has(callId)) {
+      activeToolCalls.add(callId);
+      // A provider that does not stream its arguments delivers them here instead.
+      const seeded = typeof args === 'string' ? args : '';
+      aggregator.toolCalls.set(callId, { id: callId, name, arguments: seeded });
+    }
+  };
+
   return {
     on_message_delta: {
       handle: (_event: string, data: unknown): void => {
@@ -1463,26 +1561,13 @@ export function createAggregatorEventHandlers(
           const stepCallIds: string[] = [];
           for (const tc of stepDetails.tool_calls) {
             const callId = tc.id ?? '';
-            const name = tc.name ?? '';
 
             if (!callId) {
               continue;
             }
 
-            if (resolveMcpServerName && options?.clientToolNames?.has(name) !== true && name) {
-              const serverName = resolveMcpServerName(name, agentId);
-              if (serverName) {
-                aggregator.mcpServerNames?.set(callId, serverName);
-              }
-            }
-
             stepCallIds.push(callId);
-            if (!activeToolCalls.has(callId)) {
-              activeToolCalls.add(callId);
-              // A provider that does not stream its arguments delivers them here instead.
-              const seeded = typeof tc.args === 'string' ? tc.args : '';
-              aggregator.toolCalls.set(callId, { id: callId, name, arguments: seeded });
-            }
+            announceToolCall(callId, tc.name ?? '', agentId, tc.args);
           }
           chunkResolver.registerStep(stepData?.id ?? '', stepCallIds);
         }
@@ -1490,7 +1575,7 @@ export function createAggregatorEventHandlers(
     },
 
     on_run_step_delta: {
-      handle: (_event: string, data: unknown): void => {
+      handle: (_event: string, data: unknown, metadata?: unknown): void => {
         const deltaData = data as {
           id?: string;
           delta?: { type: string; tool_calls?: ToolCallChunk[] };
@@ -1498,9 +1583,18 @@ export function createAggregatorEventHandlers(
         const delta = deltaData?.delta;
 
         if (delta?.type === 'tool_calls' && delta.tool_calls) {
+          const invocation = invocationScope(metadata);
           for (const tc of delta.tool_calls) {
+            /* A call after the first of a streamed batch can be opened by this chunk alone. */
+            if (tc.id && tc.name && !activeToolCalls.has(tc.id)) {
+              announceToolCall(
+                tc.id,
+                tc.name,
+                resolveMcpServerName ? resolveStepAgentId(metadata) : undefined,
+              );
+            }
             // Resolved before the empty-args check so an id-bearing opening chunk is recorded.
-            const callId = chunkResolver.resolve(deltaData?.id ?? '', tc);
+            const callId = chunkResolver.resolve(deltaData?.id ?? '', tc, invocation);
             const args = typeof tc.args === 'string' ? tc.args : '';
             if (!args || !callId || aggregator.toolOutputs.has(callId)) {
               continue;
@@ -1552,7 +1646,9 @@ export function createAggregatorEventHandlers(
 
         for (const { id, args } of completedToolCallArguments(data)) {
           const existing = aggregator.toolCalls.get(id);
-          if (existing && existing.arguments === '') {
+          /* Continuation chunks can be lost when a mark moves them onto a new step, so the
+             completed message supplies what the stream did not. */
+          if (existing && !isCompleteJson(existing.arguments)) {
             existing.arguments = args;
           }
         }

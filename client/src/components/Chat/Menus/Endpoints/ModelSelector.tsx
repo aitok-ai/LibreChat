@@ -1,7 +1,8 @@
-import React, { useCallback, useMemo } from 'react';
-import { TooltipAnchor } from '@librechat/client';
-import { QueryKeys } from 'librechat-data-provider';
-import { useQueryClient } from '@tanstack/react-query';
+import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useParams } from 'react-router-dom';
+import { Skeleton, TooltipAnchor } from '@librechat/client';
+import { useIsFetching, useQueryClient } from '@tanstack/react-query';
+import { Constants, QueryKeys, isAgentsEndpoint } from 'librechat-data-provider';
 import type { QueryClient } from '@tanstack/react-query';
 import type { ModelSelectorProps } from '~/common';
 import {
@@ -10,15 +11,19 @@ import {
   renderSearchResults,
   renderCustomGroups,
 } from './components';
+import { ModelSelectorChatProvider, useModelSelectorChatContext } from './ModelSelectorChatContext';
+import { isModelSelectorResolving, readTriggerWidth, writeTriggerWidth } from './bounds';
 import { ModelSelectorProvider, useModelSelectorContext } from './ModelSelectorContext';
 import { useShortcutAriaKey, useShortcutHint } from '~/hooks/useKeyboardShortcuts';
-import { ModelSelectorChatProvider } from './ModelSelectorChatContext';
+import { useGetEndpointsQuery, useGetStartupConfig } from '~/data-provider';
 import { getSelectedIcon, getDisplayValue } from './utils';
 import { activateCatalog } from '~/hooks/useCatalogWarmup';
+import { useLocale } from '~/Providers/LocaleContext';
 import { CustomMenu as Menu } from './CustomMenu';
 import { isModelSelectorShown } from './shown';
 import DialogManager from './DialogManager';
 import { useLocalize } from '~/hooks';
+import { cn } from '~/utils';
 
 export function activateSelectorCatalogs(
   open: boolean,
@@ -27,7 +32,6 @@ export function activateSelectorCatalogs(
   if (!open) return;
   activateCatalog('models');
   activateCatalog('agents');
-  activateCatalog('assistants');
   /** Endpoint and startup config queries otherwise stay fresh forever. Refresh them when the
    * selector opens so a backend restart or admin config change reaches the model menu. */
   void queryClient.invalidateQueries([QueryKeys.endpoints]);
@@ -49,15 +53,26 @@ export interface ModelSelectorField {
   popoverClassName?: string;
 }
 
-export function ModelSelectorContent({ field }: { field?: ModelSelectorField } = {}) {
+export function ModelSelectorContent({
+  field,
+  resolving = false,
+}: {
+  field?: ModelSelectorField;
+  resolving?: boolean;
+} = {}) {
   const localize = useLocalize();
   const queryClient = useQueryClient();
+  const lang = useLocale();
   const handleOpenChange = useCallback(
     (open: boolean) => activateSelectorCatalogs(open, queryClient),
     [queryClient],
   );
   const modelSelectorHint = useShortcutHint('openModelSelector', localize('com_ui_select_model'));
   const modelSelectorAriaKey = useShortcutAriaKey('openModelSelector');
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const [cachedWidth, setCachedWidth] = useState<number | null>(() =>
+    field ? null : readTriggerWidth(),
+  );
 
   const {
     // LibreChat
@@ -93,40 +108,70 @@ export function ModelSelectorContent({ field }: { field?: ModelSelectorField } =
     () =>
       getDisplayValue({
         localize,
+        lang,
         agentsMap,
         modelSpecs,
         selectedValues,
         mappedEndpoints,
       }),
-    [localize, agentsMap, modelSpecs, selectedValues, mappedEndpoints],
+    [localize, lang, agentsMap, modelSpecs, selectedValues, mappedEndpoints],
   );
+
+  const showSkeleton = !field && resolving;
+  const hasSelection = Boolean(selectedValues.endpoint || selectedValues.modelSpec);
+
+  useLayoutEffect(() => {
+    if (field || resolving || !hasSelection) {
+      return;
+    }
+    const width = buttonRef.current?.getBoundingClientRect().width;
+    if (width != null && width > 0) {
+      writeTriggerWidth(width);
+      setCachedWidth(readTriggerWidth());
+    }
+  }, [field, resolving, hasSelection, selectedDisplayValue, selectedIcon]);
 
   /** Label first, then the value shown in the trigger, so it reads "Model, gpt-4o". */
   const valueId = field ? `${field.id}-value` : undefined;
   const labelledBy = field?.labelledBy ? `${field.labelledBy} ${valueId}` : undefined;
   const button = (
     <button
+      ref={buttonRef}
       id={field?.id}
       type={field ? 'button' : undefined}
       data-testid={field ? 'model-field-button' : 'model-selector-button'}
+      aria-busy={showSkeleton || undefined}
       aria-keyshortcuts={field ? undefined : modelSelectorAriaKey}
       aria-describedby={field?.describedBy}
-      className={
-        field
-          ? 'border-border-light bg-presentation text-text-primary hover:bg-surface-active-alt rounded-theme-control flex h-9 w-full max-w-full items-center gap-2 border px-3 py-2 text-sm'
-          : 'border-border-light bg-presentation text-text-primary hover:bg-surface-active-alt rounded-theme-control flex h-9 max-w-full items-center gap-2 border px-3 py-2 text-sm'
-      }
+      className={cn(
+        'border-border-light bg-presentation text-text-primary hover:bg-surface-active-alt rounded-theme-control flex h-9 w-full max-w-full items-center gap-2 border px-3 py-2 text-sm',
+        !field && 'justify-start',
+      )}
       aria-labelledby={labelledBy}
       aria-label={labelledBy ? undefined : localize('com_ui_select_model')}
     >
-      {selectedIcon && React.isValidElement(selectedIcon) && (
-        <div className="flex shrink-0 items-center justify-center overflow-hidden">
-          {selectedIcon}
-        </div>
+      {showSkeleton ? (
+        <>
+          <Skeleton
+            aria-hidden="true"
+            data-testid="model-selector-skeleton"
+            className="size-5 shrink-0 rounded-full"
+          />
+          <Skeleton aria-hidden="true" className="h-4 w-11 min-w-0 flex-1 rounded-sm" />
+          <span className="sr-only">{localize('com_ui_select_model')}</span>
+        </>
+      ) : (
+        <>
+          {selectedIcon && React.isValidElement(selectedIcon) && (
+            <div className="flex size-5 shrink-0 items-center justify-center overflow-hidden">
+              {selectedIcon}
+            </div>
+          )}
+          <span id={valueId} dir="auto" className="min-w-0 truncate text-start">
+            {selectedDisplayValue}
+          </span>
+        </>
       )}
-      <span id={valueId} className="truncate text-start">
-        {selectedDisplayValue}
-      </span>
     </button>
   );
   /** A form field is named by the label beside it, so a hint over it would only repeat
@@ -143,19 +188,17 @@ export function ModelSelectorContent({ field }: { field?: ModelSelectorField } =
 
   return (
     <div
-      className={
-        field
-          ? 'relative flex w-full min-w-0 flex-col gap-2'
-          : 'relative flex max-w-[60vw] min-w-0 flex-col items-center gap-2 sm:max-w-xs'
-      }
+      style={showSkeleton && cachedWidth != null ? { width: `${cachedWidth}px` } : undefined}
+      className={cn(
+        'relative flex min-w-0 flex-col gap-2',
+        field ? 'w-full' : 'max-w-[60vw] sm:max-w-xs',
+        showSkeleton && cachedWidth == null && 'sm:min-w-[8.5rem]',
+      )}
     >
       <Menu
-        className={field ? 'justify-start' : undefined}
+        className="justify-start"
         popoverClassName={field?.popoverClassName}
-        onOpenChange={(open) => {
-          handleOpenChange(open);
-          activateSelectorCatalogs(open);
-        }}
+        onOpenChange={handleOpenChange}
         values={selectedValues}
         onValuesChange={(values: Record<string, any>) => {
           setSelectedValues({
@@ -195,6 +238,56 @@ export function ModelSelectorContent({ field }: { field?: ModelSelectorField } =
   );
 }
 
+function ChatModelSelectorContent({ startupConfig }: ModelSelectorProps) {
+  const { conversationId: routeConversationId } = useParams();
+  const startupQuery = useGetStartupConfig();
+  const endpointsQuery = useGetEndpointsQuery();
+  const {
+    endpoint: chatEndpoint,
+    model: chatModel,
+    spec: chatSpec,
+    agent_id: chatAgentId,
+  } = useModelSelectorChatContext();
+  const { selectedValues, mappedEndpoints, modelSpecs, agentsMap } = useModelSelectorContext();
+  const rolesFetching = useIsFetching({ queryKey: [QueryKeys.roles] }) > 0;
+  const modelsFetching = useIsFetching({ queryKey: [QueryKeys.models] }) > 0;
+  const isConcreteRoute =
+    routeConversationId != null &&
+    routeConversationId !== '' &&
+    routeConversationId !== Constants.NEW_CONVO;
+  const convoFetching =
+    useIsFetching({
+      queryKey: [QueryKeys.conversation, routeConversationId ?? ''],
+    }) > 0;
+  const chatSelection = useMemo(() => {
+    let resolvedChatModel = chatModel || '';
+    if (isAgentsEndpoint(chatEndpoint) && chatAgentId) {
+      resolvedChatModel = chatAgentId;
+    }
+    return {
+      endpoint: chatEndpoint || '',
+      model: resolvedChatModel,
+      modelSpec: chatSpec || '',
+    };
+  }, [chatEndpoint, chatModel, chatSpec, chatAgentId]);
+
+  const resolving = isModelSelectorResolving({
+    selectedValues,
+    chatSelection,
+    mappedEndpoints: mappedEndpoints ?? [],
+    modelSpecs: modelSpecs ?? [],
+    agentsMap,
+    startupLoading:
+      startupConfig == null && startupQuery.isLoading && startupQuery.failureCount === 0,
+    endpointsLoading: endpointsQuery.isLoading && endpointsQuery.failureCount === 0,
+    rolesFetching,
+    modelsFetching,
+    routeConversationPending: isConcreteRoute && convoFetching,
+  });
+
+  return <ModelSelectorContent resolving={resolving} />;
+}
+
 export default function ModelSelector({ startupConfig }: ModelSelectorProps) {
   if (!isModelSelectorShown(startupConfig)) {
     return null;
@@ -203,7 +296,7 @@ export default function ModelSelector({ startupConfig }: ModelSelectorProps) {
   return (
     <ModelSelectorChatProvider>
       <ModelSelectorProvider startupConfig={startupConfig}>
-        <ModelSelectorContent />
+        <ChatModelSelectorContent startupConfig={startupConfig} />
       </ModelSelectorProvider>
     </ModelSelectorChatProvider>
   );

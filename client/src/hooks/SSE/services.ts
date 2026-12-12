@@ -12,10 +12,8 @@ import type {
   TemplateServices,
   NavigationServices,
   EventServicesParams,
-  EventTransportServices,
   ConversationCacheServices,
   FileServices,
-  LegacyStreamServices,
 } from '@librechat/chat/react';
 import type { TStartupConfig } from 'librechat-data-provider';
 import type { QueryClient } from '@tanstack/react-query';
@@ -30,32 +28,24 @@ import {
   getConversationDraftId,
   upsertConvoInAllQueries,
   updateConvoInAllQueries,
-  addFileToCache,
-  clearComposerDrafts,
   adoptComposerConversation,
   markLocallyCommittedReply,
   removeConvoFromAllQueries,
 } from '~/utils';
 import {
   startupConfigKey,
-  useGetUserBalance,
   queueTitleGeneration,
   markTitleGenerationProcessed,
   useReconcileConversationCodeEnvironmentMutation,
 } from '~/data-provider';
 import { transferFileSearchPreference, withFileSearchPreference } from '~/hooks/Files/search';
 import useFocusRegeneratedResponse from '~/hooks/Chat/useFocusRegeneratedResponse';
+import { recoverDraftApproval, settleDraftApproval } from '~/utils/draftApproval';
 import { getFailedCodeDecisionRequest } from '~/hooks/Agents/codeDecision';
 import useGetConversation from '~/hooks/Conversations/useGetConversation';
-import { useChatTransport } from '~/Providers/ChatTransportContext';
-import { useChatSettings } from '~/Providers/ChatSettingsContext';
 import { updateAttachmentCaches } from './useAttachmentHandler';
-import { recoverDraftApproval } from '~/utils/draftApproval';
 import { useApplyAgentTemplate } from '~/hooks/Agents';
-import { reopenTermsOnRefusal } from '~/utils/terms';
-import { useReleaseNewConversation } from './cache';
 import { useLiveAnnouncer } from '~/Providers';
-import useLocalize from '~/hooks/useLocalize';
 import { getConvoTitle } from './turns';
 
 /** The sidebar, pinned, search and project lists, written through the helpers that walk every
@@ -112,14 +102,13 @@ export default function useEventServices({
   const showRegenerated = useFocusRegeneratedResponse();
   const { mutate: reconcileCodeDecision } =
     useReconcileConversationCodeEnvironmentMutation(setConversation);
-  const { token } = useChatSettings().auth;
-  const chatTransport = useChatTransport();
 
   const drafts = useMemo<DraftServices>(
     () => ({
       ...appDraftServices,
       recoverApproval: (submission, id) =>
         recoverDraftApproval(queryClient, submission, id, jotai.get(submissionByIndex(runIndex))),
+      settleApproval: (submission, record) => settleDraftApproval(queryClient, submission, record),
     }),
     [queryClient, jotai, runIndex],
   );
@@ -172,15 +161,9 @@ export default function useEventServices({
   const files = useMemo<FileServices>(
     () => ({
       onAttachment: (attachment) => updateAttachmentCaches(queryClient, attachment),
-      onImageFile: (file) => addFileToCache(queryClient, file),
     }),
     [queryClient],
   );
-  const transport = useMemo<EventTransportServices>(
-    () => ({ abortRun: (request) => chatTransport.abortRun(request, { token }) }),
-    [chatTransport, token],
-  );
-
   return useMemo(
     () => ({
       conversations,
@@ -190,46 +173,8 @@ export default function useEventServices({
       focus,
       templates,
       files,
-      transport,
       logger,
     }),
-    [conversations, drafts, navigation, focus, templates, files, transport],
-  );
-}
-
-/** The app's transport, balance and terms services behind the Assistants stream. The balance
- *  observer lives here, on the one path that refreshes it after a turn. */
-export function useLegacyServices(runIndex = 0): LegacyStreamServices {
-  const queryClient = useQueryClient();
-  const releaseNewConversation = useReleaseNewConversation(runIndex);
-  const localize = useLocalize();
-  const { auth, config } = useChatSettings();
-  const { token, isAuthenticated = false } = auth;
-  const { balanceEnabled = false } = config;
-  const chatTransport = useChatTransport();
-  const { refetch: refetchBalance } = useGetUserBalance({
-    enabled: isAuthenticated && balanceEnabled,
-  });
-
-  return useMemo(
-    () => ({
-      transport: chatTransport.stream({ token }),
-      refreshBalance: () => {
-        if (balanceEnabled) void refetchBalance();
-      },
-      reopenTermsOnRefusal: (data) =>
-        reopenTermsOnRefusal(queryClient, data) ? localize('com_error_terms_not_accepted') : null,
-      clearComposerDrafts,
-      releaseNewConversation,
-    }),
-    [
-      chatTransport,
-      token,
-      balanceEnabled,
-      refetchBalance,
-      queryClient,
-      localize,
-      releaseNewConversation,
-    ],
+    [conversations, drafts, navigation, focus, templates, files],
   );
 }

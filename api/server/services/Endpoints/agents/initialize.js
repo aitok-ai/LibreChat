@@ -2,6 +2,7 @@ const { logger } = require('@librechat/data-schemas');
 const { createContentAggregator, GraphNodeKeys } = require('@librechat/agents');
 const {
   resolveSender,
+  createSessionReadTools,
   copyToolApprovalAdmissionMetadata,
   resolveRunConversation,
   resolveAdmittedCodeEnvironmentDecision,
@@ -59,6 +60,7 @@ const {
   initializeWithAuthority,
   retainScheduleMCPCompletion,
   scheduleExecution,
+  scheduleWorkspaceAdmission,
   grantExecution,
   scheduleSubject,
   subscriptionSubject,
@@ -68,6 +70,7 @@ const {
   hasEntityEmbeddings,
   isStableContextEnabled,
   AgentNotFoundError,
+  admitResolvedAgent,
 } = require('@librechat/api');
 const {
   resolveSubagents,
@@ -257,6 +260,7 @@ const initializeClientWithProvider = async ({
   upstreamTokenProvider,
   upstreamTokenProviderResolver,
   isResume,
+  admitAgent,
 }) => {
   if (!endpointOption) {
     throw new Error('Endpoint option not provided');
@@ -388,6 +392,7 @@ const initializeClientWithProvider = async ({
       if (!primaryAgent) {
         throw new AgentNotFoundError();
       }
+      await admitResolvedAgent(primaryAgent, admitAgent);
 
       const validationResult = await validateAgentModel({
         req,
@@ -709,6 +714,13 @@ const initializeClientWithProvider = async ({
   req.resolvedConversation = requestConversation;
   req.chatProjectContext = chatProjectContext;
   req.chatProjectContextEnabled = true;
+  /** The deployment switch AND the role grant. `initializeAgent` rebuilds
+   *  `bash_tool`, `read_file` and the workspace file tools from this flag after
+   *  the tool loader has already dropped `execute_code` for a denied role, and
+   *  forwards the code-environment context to their handlers — so the grant has
+   *  to travel with the flag, not just with the tool list. */
+  const codeEnvAvailable = codeCapabilityEnabled && toolRoleGrants?.runCode === true;
+  const authority = grantExecution(getMCPRequestContext(req, res));
   const { decision: codeEnvironmentDecision, conversation: admittedConversation } =
     await resolveAdmittedCodeEnvironmentDecision({
       appConfig,
@@ -716,7 +728,19 @@ const initializeClientWithProvider = async ({
       conversationId,
       requestedMode: runtimeRequestBody?.codeEnvironmentMode,
       requestedSelections: runtimeRequestBody?.codeWorkspaces,
-      defaultSelections: grantExecution(getMCPRequestContext(req, res))?.codeWorkspaces,
+      defaultSelections: authority?.codeWorkspaces,
+      schedule: scheduleWorkspaceAdmission(req, authority, {
+        userId: req.user.id,
+        getAppConfig,
+        codeExecutionAvailable: codeEnvAvailable,
+        statefulSessionsAvailable,
+        readRetryDecision: (id) =>
+          db.readScheduleRetryCodeEnvironmentDecision({
+            user: req.user.id,
+            tenantId: req.user.tenantId ?? null,
+            conversationId: id,
+          }),
+      }),
       readDecision: (id) => db.readAdmittedConvoCodeEnvironmentDecision(req.user.id, id),
     });
   req.resolvedConversation = admittedConversation;
@@ -735,12 +759,6 @@ const initializeClientWithProvider = async ({
   }
   delete endpointOption.agent;
 
-  /** The deployment switch AND the role grant. `initializeAgent` rebuilds
-   *  `bash_tool`, `read_file` and the workspace file tools from this flag after
-   *  the tool loader has already dropped `execute_code` for a denied role, and
-   *  forwards the code-environment context to their handlers — so the grant has
-   *  to travel with the flag, not just with the tool list. */
-  const codeEnvAvailable = codeCapabilityEnabled && toolRoleGrants?.runCode === true;
   /** The same pairing for the other gated tool. Read only by the resend-file
    *  priming inside `initializeAgent`: `false` skips re-hydrating prior-turn
    *  `file_search` files, whose usage counters would otherwise be bumped and
@@ -868,7 +886,7 @@ const initializeClientWithProvider = async ({
       getConvoFiles: db.getConvoFiles,
       getConvoExcludedFiles: db.getConvoExcludedFiles,
       getAccessibleMcpServerNames,
-      updateFilesUsage: db.updateFilesUsage,
+      recordFilesUsage: db.recordFilesUsage,
       getUserKeyValues: db.getUserKeyValues,
       getUserCodeFiles: db.getUserCodeFiles,
       getDeferredProvisionFiles: db.getDeferredProvisionFiles,
@@ -966,7 +984,7 @@ const initializeClientWithProvider = async ({
         getConvoFiles: db.getConvoFiles,
         getConvoExcludedFiles: db.getConvoExcludedFiles,
         getAccessibleMcpServerNames,
-        updateFilesUsage: db.updateFilesUsage,
+        recordFilesUsage: db.recordFilesUsage,
         getUserKeyValues: db.getUserKeyValues,
         getUserCodeFiles: db.getUserCodeFiles,
         getDeferredProvisionFiles: db.getDeferredProvisionFiles,
@@ -1515,7 +1533,7 @@ const initializeClientWithProvider = async ({
             getConvoFiles: db.getConvoFiles,
             getConvoExcludedFiles: db.getConvoExcludedFiles,
             getAccessibleMcpServerNames,
-            updateFilesUsage: db.updateFilesUsage,
+            recordFilesUsage: db.recordFilesUsage,
             getUserKeyValues: db.getUserKeyValues,
             getUserCodeFiles: db.getUserCodeFiles,
             getDeferredProvisionFiles: db.getDeferredProvisionFiles,
@@ -2162,6 +2180,7 @@ const initializeClientWithProvider = async ({
     subagentAggregatorsByToolCallId,
     subagentTasks,
     runFiles: runFileBindings.session,
+    sessionReads: createSessionReadTools(req, primaryConfig.id, process.env.JWT_SECRET, db),
     watch: await resolveWatchTools({ user: req.user, agentId: primaryConfig.id, conversationId }),
     sdkFiles: createChatSdkFileSession({
       audit: (event) => logger.warn('[agents:sdk-files]', event),
