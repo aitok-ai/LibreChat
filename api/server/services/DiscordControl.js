@@ -1,16 +1,21 @@
 const mongoose = require('mongoose');
+const { CacheKeys } = require('librechat-data-provider');
 const {
-  decryptCredential,
+  createDiscordDeploymentKeys,
   createDiscordIngressRuntime,
-  createDiscordBrowserConsent,
+  createDiscordLinkRuntime,
   createDiscordPersonalLinks,
   createDiscordProviderFactory,
   createDiscordAgentAccess,
-  createDiscordAskOwner,
+  createDiscordAskSender,
+  normalizeDiscordInteraction,
+  createDiscordRegistration,
   createDiscordExecutionRuntime,
   GenerationJobManager,
   createProxyAwareFetch,
   createDiscordManagementSettingsReader,
+  discordMetricsSink,
+  standardCache,
 } = require('@librechat/api');
 const {
   createDiscordApplicationLookup,
@@ -20,6 +25,8 @@ const {
   createDiscordAckMarker,
   createDiscordBindingStorage,
   createDiscordConsentStorage,
+  createDiscordProofStorage,
+  createDiscordBrowserSessionStorage,
   createDiscordEffectStorage,
   createDiscordWebhookPause,
   logger,
@@ -36,37 +43,61 @@ const common = {
   serviceToken: () => process.env.DISCORD_SERVICE_TOKEN,
   slackToken: () => process.env.CHANNEL_SERVICE_TOKEN,
   credentialKey: () => process.env.CREDS_KEY,
+  keys: createDiscordDeploymentKeys(process.env),
 };
 const access = createDiscordAgentAccess({ access: db, findUser: db.findUser });
 const bindings = createDiscordBindingStorage(mongoose);
 const consent = createDiscordConsentStorage(mongoose);
+const personal = createDiscordPersonalLinks({
+  applications: createDiscordApplicationStorage(mongoose),
+  guilds: createDiscordGuildStorage(mongoose),
+  bindings,
+  consent,
+  readSettings,
+  canUse: access,
+  keys: common.keys,
+  provider: createDiscordProviderFactory({
+    publicBaseUrl: process.env.DOMAIN_SERVER,
+    fetch: createProxyAwareFetch(),
+    cache: standardCache(CacheKeys.DISCORD_METADATA),
+  }),
+});
+/** The API's Discord Channels registration on the shared provider descriptor. */
+const descriptor = createDiscordRegistration({
+  normalize: normalizeDiscordInteraction,
+  links: personal.links,
+});
 module.exports = {
-  personal: createDiscordPersonalLinks({
-    applications: createDiscordApplicationStorage(mongoose),
-    guilds: createDiscordGuildStorage(mongoose),
-    bindings,
+  descriptor,
+  personal,
+  link: createDiscordLinkRuntime({
+    ...common,
+    readAppConfig: getAppConfig,
     consent,
-    readSettings,
+    bindings,
+    guilds: createDiscordGuildStorage(mongoose),
+    applications: createDiscordApplicationStorage(mongoose),
+    proofs: createDiscordProofStorage(mongoose),
+    browserSessions: createDiscordBrowserSessionStorage(mongoose),
     canUse: access,
-    decrypt: decryptCredential,
     provider: createDiscordProviderFactory({
       publicBaseUrl: process.env.DOMAIN_SERVER,
       fetch: createProxyAwareFetch(),
     }),
-  }),
-  browser: createDiscordBrowserConsent({
-    ...common,
-    readSettings,
-    consent,
-    bindings,
-    canUse: access,
+    sessionSecret: process.env.JWT_SECRET,
+    publicBaseUrl: process.env.DOMAIN_SERVER,
+    clientBaseUrl: process.env.DOMAIN_CLIENT,
+    logger,
   }),
   ...createDiscordIngressRuntime({
     ...common,
-    askOwner: createDiscordAskOwner({ ...common, bindings, consent, canUse: access }),
+    channels: descriptor.channels,
+    sender: createDiscordAskSender({ ...common, bindings, consent, canUse: access }),
     readSettings,
     markFlushed: createDiscordAckMarker(mongoose),
     inbox: createDiscordInboxStorage.bind(null, mongoose),
+    logger,
+    metrics: discordMetricsSink,
   }),
   work: createDiscordExecutionRuntime({
     ...common,
@@ -87,5 +118,6 @@ module.exports = {
     fetch: createProxyAwareFetch(),
     webBase: process.env.DOMAIN_CLIENT || process.env.DOMAIN_SERVER,
     logger,
+    metrics: discordMetricsSink,
   }),
 };

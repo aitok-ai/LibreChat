@@ -77,6 +77,8 @@ export type { ProviderDescriptor } from './descriptor';
 export * from './types/queuedTurns';
 /* access permissions */
 export * from './accessPermissions';
+/* sharing scopes */
+export * from './sharing';
 /* query/mutation keys */
 export * from './keys';
 /* api call helpers */
@@ -91,7 +93,12 @@ export {
   downloadVideoJobZip,
   chatResume,
   fixedScheduleStream,
+  fixedScheduleRunStream,
+  messageToolCallPart,
   sharedFileDownload,
+  filePreview,
+  fileDownload,
+  codeOutputDownload,
   buildLoginRedirectUrl,
 } from './api-endpoints';
 export { default as request } from './request';
@@ -127,6 +134,7 @@ export * from './approval';
 export * from './types/channels';
 export * from './types/responseReview';
 export * from './types/channelIdentity';
+export * from './types/providerLinks';
 export * from './channelProvider';
 export * from './channelLink';
 export * from './types/channelFeedback';

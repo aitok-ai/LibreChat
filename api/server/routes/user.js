@@ -1,5 +1,6 @@
 const express = require('express');
 const {
+  rejectReservedPluginAuth,
   createUserPreferencesHandler,
   createDisplayNameHandler,
   preAuthTenantMiddleware,
@@ -48,7 +49,7 @@ router.patch('/preferences', requireJwtAuth, configMiddleware, updateUserPrefere
 router.patch('/name', requireJwtAuth, strictConfigMiddleware, createDisplayNameHandler(updateUser));
 router.get('/terms', requireJwtAuth, getTermsStatusController);
 router.post('/terms/accept', requireJwtAuth, acceptTermsController);
-router.post('/plugins', requireJwtAuth, updateUserPluginsController);
+router.post('/plugins', requireJwtAuth, rejectReservedPluginAuth, updateUserPluginsController);
 router.post('/follow', requireJwtAuth, followUserController);
 router.delete('/delete', requireJwtAuth, canDeleteAccount, configMiddleware, deleteUserController);
 router.post(

@@ -15,18 +15,18 @@ import type {
   createDiscordGuildStorage,
   DiscordInstallStorage,
 } from '@librechat/data-schemas';
+import type { Request as HttpRequest, Response as HttpResponse, RequestHandler } from 'express';
 import type { DiscordChannelConfig } from 'librechat-data-provider';
-import type { RequestHandler } from 'express';
+import type { DiscordProviderClient, DiscordMetadataCache } from './client';
 import type { SlackWorkspaceAdminDependencies } from '../workspaceRuntime';
 import type { GetAppConfigOptions } from '~/app/service';
 import type { DiscordManagementHandlers } from './http';
 import type { SafeErrorMetadata } from '~/utils/errors';
-import type { DiscordProviderClient } from './client';
+import type { DiscordKeyring } from './keys';
+import { createDiscordProviderClient, createDiscordLookupState } from './client';
 import { createDiscordManagementHandlers, DISCORD_CALLBACK_PATH } from './http';
-import { encryptCredential, decryptCredential } from '~/crypto/credentials';
 import { createSlackWorkspaceAdminGuard } from '../workspaceRuntime';
 import { createDiscordManagementService } from './service';
-import { createDiscordProviderClient } from './client';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { getOAuthCallbackUrl } from '~/oauth/url';
 
@@ -55,18 +55,28 @@ const disabledProvider: DiscordProviderClient = {
   inspectChannel: async () => refused,
   authorizationURL: () => refused,
   exchangeGuild: async () => refused,
+  identityURL: () => refused,
+  exchangeIdentity: async () => refused,
 };
 
 export function createDiscordProviderFactory(deps: {
   fetch: (url: string, init: RequestInit) => Promise<Response>;
   publicBaseUrl?: string;
+  /** Shared metadata cache for read paths, bounded by `management.metadataCacheMs`. */
+  cache?: DiscordMetadataCache;
 }): (config: DiscordHttpConfig) => DiscordProviderClient {
   const redirectUri = getOAuthCallbackUrl(
     deps.publicBaseUrl || 'http://localhost:3080',
     DISCORD_CALLBACK_PATH,
   );
+  const lookups = createDiscordLookupState();
   return (config) =>
-    createDiscordProviderClient({ fetch: deps.fetch, config: { ...config, redirectUri } });
+    createDiscordProviderClient({
+      fetch: deps.fetch,
+      cache: deps.cache,
+      lookups,
+      config: { ...config, redirectUri, metadataCacheMs: config.management.metadataCacheMs },
+    });
 }
 
 export function createDiscordManagementRuntime(
@@ -78,12 +88,16 @@ export function createDiscordManagementRuntime(
     applications: ReturnType<typeof createDiscordApplicationStorage>;
     guilds: ReturnType<typeof createDiscordGuildStorage>;
     states: DiscordInstallStorage;
+    keys: Pick<DiscordKeyring, 'seal' | 'open' | 'fresh'>;
     browserSessions: DiscordBrowserSessionStorage;
     readSettings: () => Promise<DiscordHttpConfig | undefined>;
     sessionSecret: string;
+    /** Finishes account-link proofs that return through the shared OAuth callback. */
+    link?: (req: HttpRequest, res: HttpResponse) => Promise<boolean>;
     publicBaseUrl?: string;
     clientBaseUrl?: string;
     fetch: (url: string, init: RequestInit) => Promise<Response>;
+    cache?: DiscordMetadataCache;
     logger: { error: (message: string, metadata: SafeErrorMetadata) => void };
   },
 ): DiscordManagementHandlers {
@@ -113,6 +127,8 @@ export function createDiscordManagementRuntime(
         ].includes(method);
         if (!config.enabled && !cleanup) {
           if (method === 'callback') {
+            // An account-link callback reports the outage on its own result page.
+            if (await deps.link?.(req, res)) return;
             res.redirect(
               getOAuthCallbackUrl(clientBaseUrl, '/oauth/error?error=discord_not_configured'),
             );
@@ -145,8 +161,6 @@ export function createDiscordManagementRuntime(
           },
           directory: deps.directory,
           pageSize: config.managementPageSize,
-          encrypt: encryptCredential,
-          decrypt: decryptCredential,
           settings: async () => {
             const current = await deps.readSettings();
             return {

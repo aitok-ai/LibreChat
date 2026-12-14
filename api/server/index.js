@@ -16,6 +16,10 @@ const {
   logger,
   runAsSystem,
   createRoleChangeSource,
+  createSearchSourceStorage,
+  createSearchOwnerReader,
+  createSearchTitleReader,
+  createPostgresDatabase,
   createGenerationFenceStorage,
 } = require('@librechat/data-schemas');
 const { CacheKeys } = require('librechat-data-provider');
@@ -26,6 +30,7 @@ const {
   apiNotFound,
   createMetrics,
   createProductTrackingMiddleware,
+  protectSearchTelemetry,
   applyCspNonce,
   createCspPolicy,
   shellCacheHeaders,
@@ -38,11 +43,12 @@ const {
   excludeRumBodyParser,
   GenerationJobManager,
   createFixedDrainRecorder,
+  createConversationClaims,
+  conversationClaimsEnabled,
   QUERY_DEVTOOLS_HEADER,
   createStreamServices,
   createCompactionRetirement,
   agentStartupIngressMiddleware,
-  agentStartupTelemetryMiddleware,
   initializeFileStorage,
   initializeDeploymentSkills,
   initializeDeploymentPlugins,
@@ -61,6 +67,7 @@ const {
   readBundledThemeBoot,
   createDeploymentThemeShell,
   preAuthTenantMiddleware,
+  mountImages,
   requestContextMiddleware,
   registerShutdownTask,
   startRoleCacheInvalidation,
@@ -70,6 +77,7 @@ const {
   registerBackgroundTaskShutdown,
   configureServerTimeouts,
   createReadinessHandler,
+  createServerReadinessSettings,
   createChatReadinessGate,
   isShutdownInProgress,
   keyvRedisClient,
@@ -84,6 +92,7 @@ const {
   createScheduleWriteGate,
   startCodeEnvironmentLifecycleReconciler,
   startMeiliRetention,
+  mountProtectedSearch,
   waitForKeyvRedisClient,
   warnOnUnreachableDeliveryPaths,
   createCodeApiUploadRegistry,
@@ -131,6 +140,7 @@ const {
 const { resumeAgentEventDetachedAction } = require('./services/Agents/detachedActionResume');
 const { promoteInterruptedRunSteers } = require('./controllers/agents/promotion');
 const subscriptionRuns = require('./services/Events/reconcile');
+const eventRuns = require('./services/Events/runs').reconciler;
 const redeliveries = require('./services/Events/redeliver');
 const renewals = require('./services/Events/renew');
 const tokenHooks = require('./services/Events/tokens').reconciler;
@@ -187,6 +197,15 @@ const configureGenerationStreams = () => {
   GenerationJobManager.configure({
     ...streamServices,
     generationFence: createGenerationFenceStorage(mongoose),
+    conversationClaims: {
+      enabled: () => getAppConfig({ baseOnly: true }).then(conversationClaimsEnabled),
+      acquire: createConversationClaims({
+        acquireResourceLock: agentEventMethods.acquireResourceLock,
+        renewResourceLock: agentEventMethods.renewResourceLock,
+        releaseResourceLock: agentEventMethods.releaseResourceLock,
+        ...agentEventMethods.fixedScheduleWrites,
+      }),
+    },
     retireCompaction: createCompactionRetirement(agentEventMethods),
     recordFixedDrain: createFixedDrainRecorder(agentEventMethods.recordFixedScheduleDrain, {
       getJob: (streamId) => streamServices.jobStore.getJob(streamId),
@@ -298,6 +317,31 @@ const startServer = async () => {
   await initializeFavorites(await loadCustomConfig(false, { storageSelection: true }));
   registerShutdownTask('favorites persistence', closeFavorites, { priority: -100 });
   const appConfig = await getAppConfig({ baseOnly: true });
+  const { checks: readinessChecks, openIdReadiness } = createServerReadinessSettings(
+    appConfig?.config,
+    {
+      socialLoginEnabled: isEnabled(ALLOW_SOCIAL_LOGIN),
+      clientId: process.env.OPENID_CLIENT_ID,
+      clientSecret: process.env.OPENID_CLIENT_SECRET,
+      issuer: process.env.OPENID_ISSUER,
+      scope: process.env.OPENID_SCOPE,
+      sessionSecret: process.env.OPENID_SESSION_SECRET,
+      usePkce: isEnabled(process.env.OPENID_USE_PKCE),
+    },
+  );
+  await mountProtectedSearch(
+    app,
+    appConfig,
+    {
+      storage: createSearchSourceStorage(mongoose),
+      readOwner: createSearchOwnerReader(mongoose),
+      readTitles: createSearchTitleReader(mongoose),
+      readConfig: getAppConfig,
+      warn: () => logger.warn('[search] Protected search unavailable or rebuild failed'),
+    },
+    createPostgresDatabase,
+    process.env.PROTECTED_SEARCH_POSTGRES_URL,
+  );
   registerShutdownTask(
     'Meili retention',
     startMeiliRetention(appConfig?.config?.meiliRetention, {
@@ -458,7 +502,11 @@ const startServer = async () => {
         ioredis: ioredisClient,
         keyv: keyvRedisClient,
       },
-      isShutdownInProgress,
+      {
+        checks: readinessChecks,
+        isOpenIdReady: openIdReadiness.isReady,
+        isDraining: isShutdownInProgress,
+      },
     ),
   );
 
@@ -467,6 +515,7 @@ const startServer = async () => {
 
   // Middleware
   /* Middleware */
+  app.use(protectSearchTelemetry);
   app.use(createProductTrackingMiddleware(appConfig.config?.telemetry));
   app.use(requestContextMiddleware);
   app.use('/api/agents/chat', agentStartupIngressMiddleware);
@@ -509,7 +558,6 @@ const startServer = async () => {
   if (telemetry.enabled) {
     app.use(telemetry.telemetryMiddleware);
   }
-  app.use('/api/agents/chat', agentStartupTelemetryMiddleware);
 
   if (!ALLOW_SOCIAL_LOGIN) {
     console.warn('Social logins are disabled. Set ALLOW_SOCIAL_LOGIN=true to enable them.');
@@ -526,7 +574,7 @@ const startServer = async () => {
   }
 
   if (isEnabled(ALLOW_SOCIAL_LOGIN)) {
-    await configureSocialLogins(app, appConfig);
+    await configureSocialLogins(app, appConfig, openIdReadiness);
   }
 
   /* Per-request capability cache — must be registered before any route that calls hasCapability */
@@ -571,8 +619,9 @@ const startServer = async () => {
   app.use('/api/leaderboard', routes.leaderboard);
   app.use('/api/config', preAuthTenantMiddleware, optionalJwtAuth, routes.config);
   app.use('/api/files', await routes.files.initialize());
-  app.use(
-    '/images/',
+  mountImages(
+    app,
+    optionalJwtAuth,
     createValidateImageRequest({
       secureImageLinks: appConfig.secureImageLinks,
     }),
@@ -682,6 +731,8 @@ const startServer = async () => {
       const scheduleEngineArmed = (await initializeScheduleEngine({ idleCeilingMs })) != null;
       subscriptionRuns.initialize();
       registerShutdownTask('subscription runs', subscriptionRuns.stop, { priority: 100 });
+      eventRuns.initialize();
+      registerShutdownTask('event runs', eventRuns.stop, { priority: 100 });
       redeliveries.initialize();
       registerShutdownTask('event redeliveries', redeliveries.stop, { priority: 100 });
       renewals.initialize();

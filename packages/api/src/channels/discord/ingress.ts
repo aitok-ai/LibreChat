@@ -6,32 +6,50 @@ import type {
 } from '@librechat/data-schemas';
 import type { DiscordChannelConfig } from 'librechat-data-provider';
 import type { AdmittedInteraction, DiscordConsentAuthority } from './commands';
-import { encryptCredential } from '~/crypto/credentials';
+import type { DiscordMetricsSink } from './telemetry';
+import type { DiscordChannels } from './normalize';
+import type { DiscordKeyring } from './keys';
+import { createDiscordComponents } from './component';
+import { createDiscordTelemetry } from './telemetry';
 import { createDiscordControl } from './control';
 import { manifestVersion } from './manifest';
+import { discordInboxScope } from './keys';
 
 export function createDiscordIngressRuntime(deps: {
+  /** The API's Discord Channels registration; its normalizer maps verified payloads. */
+  channels: Pick<DiscordChannels, 'normalize'>;
   readSettings: () => Promise<DiscordChannelConfig>;
   serviceToken: () => string | undefined;
   slackToken: () => string | undefined;
   security: ReturnType<typeof createDiscordApplicationLookup>;
   admission: ReturnType<typeof createDiscordAdmissionLookup>;
   inbox: (
-    key: Buffer,
+    routing: readonly Buffer[],
     readPolicy: () => Promise<DiscordChannelConfig['inbox']>,
   ) => ReturnType<typeof createDiscordInboxStorage>;
   markFlushed: (applicationId: string, eventId: string) => Promise<void>;
-  credentialKey: () => string | undefined;
-  askOwner?: (
+  keys: Pick<DiscordKeyring, 'seal' | 'routes' | 'mac' | 'macs' | 'verify'>;
+  sender?: (
     event: AdmittedInteraction,
     admitted: DiscordConsentAuthority | null,
-  ) => Promise<AdmittedInteraction['askOwner'] | null>;
+  ) => Promise<AdmittedInteraction['sender'] | null>;
+  logger: Parameters<typeof createDiscordTelemetry>[0]['logger'];
+  metrics?: DiscordMetricsSink;
   now?: () => number;
 }): ReturnType<typeof createDiscordControl> {
   const clock = deps.now ?? Date.now;
   let inbox: ReturnType<typeof createDiscordInboxStorage> | undefined;
   return createDiscordControl({
+    channels: deps.channels,
     now: deps.now,
+    // A code button opens the modal only while the deployment links in modal_pin mode.
+    component: async (id, scope, at) =>
+      createDiscordComponents(deps.keys).open(
+        (await deps.readSettings()).linking.mode === 'modal_pin' ? id : undefined,
+        scope,
+        at,
+      ),
+    observe: createDiscordTelemetry({ logger: deps.logger, metrics: deps.metrics }).ingress,
     serviceToken: deps.serviceToken,
     slackToken: deps.slackToken,
     security: deps.security,
@@ -58,16 +76,10 @@ export function createDiscordIngressRuntime(deps: {
         );
         if (!admission) return 'conflict';
         if (!inbox) {
-          const key = deps.credentialKey();
-          if (!key || !/^[a-f0-9]{64}$/i.test(key))
-            throw new Error('Discord interaction storage key unavailable');
-          inbox = deps.inbox(
-            Buffer.from(key, 'hex'),
-            async () => (await deps.readSettings()).inbox,
-          );
+          inbox = deps.inbox(deps.keys.routes(), async () => (await deps.readSettings()).inbox);
         }
         const captured = { ...event, applicationRevision: security.revision, ...admission };
-        let askOwner: AdmittedInteraction['askOwner'] | null;
+        let sender: AdmittedInteraction['sender'] | null;
         if (
           event.ask?.public &&
           clock() < publicCheckDeadline &&
@@ -77,8 +89,8 @@ export function createDiscordIngressRuntime(deps: {
         ) {
           let timer: ReturnType<typeof setTimeout> | undefined;
           try {
-            askOwner = await Promise.race([
-              deps.askOwner?.(captured, {
+            sender = await Promise.race([
+              deps.sender?.(captured, {
                 agentId: admission.askAgentId,
                 destination: {
                   applicationId: event.applicationId,
@@ -97,7 +109,7 @@ export function createDiscordIngressRuntime(deps: {
               }),
             ]);
           } catch {
-            askOwner = null;
+            sender = null;
           } finally {
             clearTimeout(timer);
           }
@@ -112,14 +124,17 @@ export function createDiscordIngressRuntime(deps: {
             bodyHash,
             confirmation: event.command === 'confirm' || event.command === 'ask',
             awaitFlush: true,
-            publicReply: Boolean(askOwner && event.ask?.public),
+            publicReply: Boolean(sender && event.ask?.public),
             expiresAt,
-            encryptedPayload: await encryptCredential(
+            encryptedPayload: deps.keys.seal(
+              'inbox',
               JSON.stringify({
                 ...captured,
-                ...(event.ask && { ask: { ...event.ask, public: Boolean(askOwner) } }),
-                ...(askOwner ? { askOwner } : {}),
+                ...(event.ask && { ask: { ...event.ask, public: Boolean(sender) } }),
+                // Stored under the name every release reads; see the worker's payload schema.
+                ...(sender ? { askOwner: sender } : {}),
               }),
+              discordInboxScope(security.tenantId, event.applicationId, event.eventId),
             ),
           },
           now,

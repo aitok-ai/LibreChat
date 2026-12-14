@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { tenantStorage, getTenantId } from '@librechat/data-schemas';
 import {
   channelConfigSchema,
@@ -16,17 +17,22 @@ import type {
   createDiscordManagementRuntime,
   createDiscordManagementSettingsReader,
 } from './runtime';
-import { createDiscordAskOwner, createDiscordCommandAuthority } from './commandAuthority';
-import { encryptCredential, decryptCredential } from '~/crypto/credentials';
+import type { DiscordMetricsSink } from './telemetry';
+import type { DiscordKeyring } from './keys';
+import { createDiscordAskSender, createDiscordCommandAuthority } from './commandAuthority';
 import { createDiscordCommandService, discordConsentKey } from './commands';
 import { createDiscordAskGeneration } from './generation';
 import { acceptsChannelServiceToken } from '../service';
 import { createDiscordWebhookClient } from './webhook';
 import { createDiscordCommandWorker } from './worker';
+import { createDiscordComponents } from './component';
+import { createDiscordTelemetry } from './telemetry';
 
 type Management = Parameters<typeof createDiscordManagementRuntime>[0];
 type ConfigReader = Parameters<typeof createDiscordManagementSettingsReader>[0];
 type Authority = Parameters<typeof createDiscordCommandAuthority>[0];
+
+const askTurnKey = createHash('sha256').update('librechat:discord:ask-turn:v1').digest();
 
 export function createDiscordAgentAccess(
   deps: Pick<Management, 'access' | 'findUser'>,
@@ -65,18 +71,26 @@ export function createDiscordExecutionRuntime(
       serviceToken: () => string | undefined;
       slackToken: () => string | undefined;
       credentialKey: () => string | undefined;
+      keys: Pick<DiscordKeyring, 'seal' | 'open' | 'mac' | 'macs' | 'verify'>;
       generation?: Parameters<typeof createDiscordAskGeneration>[0];
       webBase?: string;
-      logger: { warn: (message: string, metadata?: Record<string, string>) => void };
+      logger: Parameters<typeof createDiscordTelemetry>[0]['logger'] & {
+        warn: (message: string, metadata?: Record<string, string>) => void;
+      };
+      metrics?: DiscordMetricsSink;
     },
 ): RequestHandler {
+  const telemetry = createDiscordTelemetry({ logger: deps.logger, metrics: deps.metrics });
   const settings = async () => {
     const config = await deps.readAppConfig({ baseOnly: true, failClosed: true });
     return channelConfigSchema.parse(config.endpoints?.agents?.channels ?? {});
   };
   const webhook = createDiscordWebhookClient({
     ...deps,
-    rate: (route, scope) => deps.logger.warn('Discord interaction rate limited', { route, scope }),
+    rate: (route, scope) => {
+      deps.logger.warn('Discord interaction rate limited', { route, scope });
+      telemetry.rate(scope);
+    },
   });
   const current = createDiscordCommandAuthority(deps);
   const canUse = createDiscordAgentAccess(deps);
@@ -94,8 +108,12 @@ export function createDiscordExecutionRuntime(
             requestTimeoutMs: policy.requestTimeoutMs,
           };
         },
-        authorize: createDiscordAskOwner({ ...deps, canUse }),
-        key: () => {
+        authorize: createDiscordAskSender({ ...deps, canUse }),
+        // The turn id must stay the same for a retried interaction across a CREDS_KEY rotation;
+        // the chat controller scopes it to the owner, so it needs no deployment secret. A job
+        // queued before this release keeps the key it may already have started a turn with.
+        key: (legacy) => {
+          if (!legacy) return askTurnKey;
           const secret = deps.credentialKey();
           if (!secret || !/^[a-f0-9]{64}$/i.test(secret))
             throw new Error('Discord ask key unavailable');
@@ -112,14 +130,23 @@ export function createDiscordExecutionRuntime(
         consent: deps.consent,
         current,
         canUse,
-        settings,
+        settings: async () => {
+          const policy = await settings();
+          const linking = policy.discord?.linking;
+          return {
+            ticketLifetimeMs: policy.ticketLifetimeMs,
+            linkLifetimeMs: policy.linkLifetimeMs,
+            mode: linking?.mode ?? 'oauth',
+            pinAttempts: linking?.pinAttempts ?? 5,
+          };
+        },
+        components: createDiscordComponents(deps.keys),
         webBase: deps.webBase ?? '',
         key: discordConsentKey(key),
       });
       return execute(event, fence);
     },
-    encrypt: encryptCredential,
-    decrypt: decryptCredential,
+    keys: deps.keys,
     scoped: (tenantId, run) => tenantStorage.run({ tenantId }, run),
     timeoutMs: async () => {
       const policy = await settings();
@@ -127,6 +154,7 @@ export function createDiscordExecutionRuntime(
       return policy.discord.requestTimeoutMs;
     },
     dropped: () => deps.logger.warn('Discord private interaction expired or unavailable'),
+    telemetry,
   });
   return async (req, res) => {
     res.set('Cache-Control', 'no-store');

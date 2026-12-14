@@ -42,9 +42,26 @@ describe('Discord deployment policy', () => {
       botPermissions: '0',
       applicationClaimTtlMs: 60_000,
       commandRecreationTtlMs: 60_000,
+      management: { readsPerMinute: 0, writesPerMinute: 0, metadataCacheMs: 0 },
+      linking: { mode: 'oauth', proofLifetimeMs: 300_000, pinAttempts: 5 },
       gateway: { enabled: gateway },
       nativeReviews,
     });
+  });
+
+  it('bounds the identity proof window and rejects unknown linking modes', () => {
+    const parse = (linking: object) => channelConfigSchema.safeParse({ discord: { linking } });
+    expect(parse({ proofLifetimeMs: 120_000 }).data?.discord?.linking).toEqual({
+      mode: 'oauth',
+      proofLifetimeMs: 120_000,
+      pinAttempts: 5,
+    });
+    expect(parse({ mode: 'modal_pin', pinAttempts: 3 }).data?.discord?.linking).toMatchObject({
+      mode: 'modal_pin',
+      pinAttempts: 3,
+    });
+    for (const linking of [{ mode: 'button' }, { proofLifetimeMs: 1000 }, { pinAttempts: 0 }])
+      expect(parse(linking).success).toBe(false);
   });
 
   it.each([0, 1.5, 17])('rejects invalid personal lookup concurrency %s', (limit) => {
@@ -57,6 +74,25 @@ describe('Discord deployment policy', () => {
     expect(
       channelConfigSchema.parse({ discord: { personalLookupConcurrency: 4 } }).discord,
     ).toHaveProperty('personalLookupConcurrency', 4);
+  });
+
+  it('keeps each management guard off until a deployment sets it', () => {
+    const management = { readsPerMinute: 15, writesPerMinute: 30, metadataCacheMs: 45_000 };
+    expect(channelConfigSchema.parse({ discord: { management } }).discord?.management).toEqual(
+      management,
+    );
+  });
+
+  it.each([
+    { readsPerMinute: -1 },
+    { readsPerMinute: 601 },
+    { writesPerMinute: 1.5 },
+    { writesPerMinute: 601 },
+    { metadataCacheMs: 60_001 },
+    { metadataCacheMs: -1 },
+    { burst: 5 },
+  ])('rejects out-of-range management settings %j', (management) => {
+    expect(channelConfigSchema.safeParse({ discord: { management } }).success).toBe(false);
   });
 
   it.each([null, { enabled: 'true' }, { gateway: { ingest: true } }, { botToken: 'invalid' }])(

@@ -2,9 +2,9 @@ import { channelSnowflakeSchema } from 'librechat-data-provider';
 import type { DiscordRegistration, DiscordCommandName } from 'librechat-data-provider';
 import type { ApplicationRecord } from '~/models/discord/application';
 import type { DiscordApplicationAuthority } from './admission';
+import { consentCleared, createConsentModel } from '~/models/discord/consent';
 import { createApplicationModel } from '~/models/discord/application';
 import { runAsSystem, tenantStorage } from '~/config/tenantContext';
-import { createConsentModel } from '~/models/discord/consent';
 import { createChannelIndexGate } from '../channelIndexes';
 import { finishDiscordConfirmation } from './confirmation';
 import { createGuildModel } from '~/models/discord/guild';
@@ -65,7 +65,7 @@ export function createDiscordApplicationStorage(db: typeof import('mongoose')) {
         registrationGeneration: change.previous,
         state: { $in: ['pending', 'staged', 'accepted'] },
       },
-      { $set: { state: 'revoked' }, $unset: { label: '', confirmationHash: '' } },
+      { $set: { state: 'revoked' }, $unset: consentCleared },
       { writeConcern: { w: 'majority', j: true } },
     );
     // The marker closes confirmation before the sweep. Only its writer or a retry
@@ -226,6 +226,44 @@ export function createDiscordApplicationStorage(db: typeof import('mongoose')) {
         await finishRegistration({ ...row, revision: value.revision, registrationChange: change });
       return true;
     },
+    /**
+     * Replaces the stored credential envelopes with the same secrets sealed under the current
+     * key. Revision, generation and credential epoch stay, so registered commands, admission and
+     * consent keep matching. Applies only while the revision and both envelopes are the ones read.
+     */
+    async reseal(input: {
+      applicationId: string;
+      revision: string;
+      stored: Pick<Credentials, 'encryptedBotToken' | 'encryptedClientSecret'>;
+      sealed: Pick<Credentials, 'encryptedBotToken' | 'encryptedClientSecret'>;
+    }): Promise<{ ok: true; application: Application } | { ok: false; code: 'changed' }> {
+      channelSnowflakeSchema.parse(input.applicationId);
+      if (!input.sealed.encryptedBotToken || !input.sealed.encryptedClientSecret)
+        throw new TypeError('Invalid Discord application credentials');
+      await ready();
+      const updated = await applications
+        .findOneAndUpdate(
+          {
+            _id: input.applicationId,
+            tenantId: tenant() ?? null,
+            revision: input.revision,
+            encryptedBotToken: input.stored.encryptedBotToken,
+            encryptedClientSecret: input.stored.encryptedClientSecret,
+            pendingUntil: { $exists: false },
+          },
+          {
+            $set: {
+              encryptedBotToken: input.sealed.encryptedBotToken,
+              encryptedClientSecret: input.sealed.encryptedClientSecret,
+            },
+          },
+          { new: true },
+        )
+        .lean();
+      return updated
+        ? { ok: true, application: metadata(updated) }
+        : { ok: false, code: 'changed' };
+    },
     async configure(input: {
       applicationId: string;
       actorId: string;
@@ -343,7 +381,15 @@ export function createDiscordApplicationStorage(db: typeof import('mongoose')) {
               revision: prior.revision,
               pendingUntil: prior.pendingUntil,
             },
-            { $set: { revision, pendingUntil: new Date(Date.now() + claimTtlMs) } },
+            // The taker publishes under its own generation, which its credentials are sealed to.
+            {
+              $set: {
+                revision,
+                generation: revision,
+                pendingUntil: new Date(Date.now() + claimTtlMs),
+              },
+            },
+            { overwriteImmutable: true },
           );
           if (acquired.matchedCount !== 1) return { ok: false, code: 'claim_expired' };
         } else if (prior.revision !== revision) return { ok: false, code: 'claim_pending' };

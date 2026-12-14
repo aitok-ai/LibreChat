@@ -32,6 +32,8 @@ const {
   clearSessionHintCookie,
   compareSecret,
   sanitizeUserForResponse,
+  sanitizeAzureAvatar,
+  getAzureResponseEndpoint,
 } = require('@librechat/api');
 const { Tools, Constants, FileSources } = require('librechat-data-provider');
 const { updateUserPluginAuth, deleteUserPluginAuth } = require('~/server/services/PluginService');
@@ -107,7 +109,7 @@ const getUserController = async (req, res) => {
       return res.status(500).json({ message: 'Error refreshing avatar' });
     }
   }
-  return res.status(200).send(userData);
+  return res.status(200).send(sanitizeAzureAvatar(userData, getAzureResponseEndpoint(process.env)));
 };
 
 // update biography

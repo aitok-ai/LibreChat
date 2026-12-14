@@ -119,14 +119,6 @@
       "count": 10
     }
   },
-  "client/src/components/Chat/Messages/Content/EditMessage.tsx": {
-    "design/disabled-recipe": {
-      "count": 1
-    },
-    "shadcn/no-restyle": {
-      "count": 9
-    }
-  },
   "client/src/components/Chat/Messages/Content/Parts/ArtifactRow.tsx": {
     "shadcn/no-restyle": {
       "count": 7
@@ -163,11 +155,6 @@
   "client/src/components/Chat/Trace/Viewer.tsx": {
     "shadcn/no-restyle": {
       "count": 2
-    }
-  },
-  "client/src/components/Chat/approval/Review.tsx": {
-    "shadcn/no-restyle": {
-      "count": 5
     }
   },
   "client/src/components/Conversations/ChatFilterMenu.tsx": {
@@ -543,11 +530,6 @@
   },
   "client/src/components/Sharing/PeoplePicker/SearchPicker.tsx": {
     "shadcn/no-inline-styles": {
-      "count": 1
-    }
-  },
-  "client/src/components/Sharing/PeoplePickerAdminSettings.tsx": {
-    "shadcn/no-restyle": {
       "count": 1
     }
   },
