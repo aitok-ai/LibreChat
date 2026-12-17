@@ -20,7 +20,6 @@ const {
   createSearchOwnerReader,
   createSearchTitleReader,
   createPostgresDatabase,
-  createGenerationFenceStorage,
 } = require('@librechat/data-schemas');
 const { CacheKeys } = require('librechat-data-provider');
 const getLogStores = require('~/cache/getLogStores');
@@ -42,12 +41,9 @@ const {
   handleJsonParseError,
   excludeRumBodyParser,
   GenerationJobManager,
-  createFixedDrainRecorder,
-  createConversationClaims,
-  conversationClaimsEnabled,
+  checkDiscordWorkerStreams,
+  startDiscordApiWorker,
   QUERY_DEVTOOLS_HEADER,
-  createStreamServices,
-  createCompactionRetirement,
   agentStartupIngressMiddleware,
   initializeFileStorage,
   initializeDeploymentSkills,
@@ -164,6 +160,7 @@ const {
 const staticCache = require('./utils/staticCache');
 const noIndex = require('./middleware/noIndex');
 const agentEventMethods = require('~/models');
+const configureGenerationStorage = require('./services/GenerationStorage');
 
 /** Route admin file-config MIME patterns through a linear-time engine (ReDoS-safe) on upload. */
 configureFileConfigRegexEngine();
@@ -192,27 +189,8 @@ const rejectScheduleWritesUntilReady = createScheduleWriteGate({
   retryAfterSeconds: CHAT_START_RETRY_AFTER_SECONDS,
 });
 
-const configureGenerationStreams = () => {
-  const streamServices = createStreamServices();
-  GenerationJobManager.configure({
-    ...streamServices,
-    generationFence: createGenerationFenceStorage(mongoose),
-    conversationClaims: {
-      enabled: () => getAppConfig({ baseOnly: true }).then(conversationClaimsEnabled),
-      acquire: createConversationClaims({
-        acquireResourceLock: agentEventMethods.acquireResourceLock,
-        renewResourceLock: agentEventMethods.renewResourceLock,
-        releaseResourceLock: agentEventMethods.releaseResourceLock,
-        ...agentEventMethods.fixedScheduleWrites,
-      }),
-    },
-    retireCompaction: createCompactionRetirement(agentEventMethods),
-    recordFixedDrain: createFixedDrainRecorder(agentEventMethods.recordFixedScheduleDrain, {
-      getJob: (streamId) => streamServices.jobStore.getJob(streamId),
-      recordPause: agentEventMethods.recordFixedSchedulePause,
-    }),
-    cleanupOnComplete: !isEnabled(process.env.STREAM_KEEP_COMPLETED_JOBS),
-  });
+const configureGenerationStreams = (appConfig) => {
+  configureGenerationStorage(appConfig);
   GenerationJobManager.setApprovalExpiredHandler(recordExpiredScheduleApproval);
   GenerationJobManager.setAdmissionGuard(agentEventMethods.isAgentTriggerPrincipalActive);
   GenerationJobManager.setTerminalHostActionHandler(
@@ -665,7 +643,11 @@ const startServer = async () => {
   /** Error handler (must be last - Express identifies error middleware by its 4-arg signature) */
   app.use(ErrorController);
 
-  configureGenerationStreams();
+  configureGenerationStreams(appConfig);
+  checkDiscordWorkerStreams(
+    appConfig?.endpoints?.agents?.channels?.discord?.worker?.placement,
+    GenerationJobManager.isRedis,
+  );
 
   configureBackgroundResponseQueue({
     enqueue: enqueueAgentTrigger,
@@ -743,6 +725,7 @@ const startServer = async () => {
       registerShutdownTask('channel feedback export', stopChannelFeedback, { priority: 100 });
       registerShutdownTask('channel authority cleanup', stopChannelCleanup, { priority: 100 });
       await initializeChannelCleanup();
+      startDiscordApiWorker(require('~/server/services/DiscordControl'));
       scheduleEngineState = scheduleEngineArmed ? 'armed' : 'unavailable';
       if (!scheduleEngineArmed) {
         // Terminal, not transient: arming is attempted once, so schedule writes are refused

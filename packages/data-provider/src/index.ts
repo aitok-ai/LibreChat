@@ -155,3 +155,5 @@ export * from './memory';
 export * from './types/discord';
 
 export * from './protectionPolicy';
+
+export { discordKeyManifest, discordSignedManifest } from './discordEdge';

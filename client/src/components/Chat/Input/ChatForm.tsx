@@ -62,6 +62,7 @@ import {
 import { onGreetingSettled, canClaimWelcomeFocus, isTouchFirst } from '../welcome';
 import { useComposerPreferences } from '~/Providers/ComposerPreferencesContext';
 import useDiscardPastedFiles from '~/hooks/Files/useDiscardPastedFiles';
+import { registerQueuedPrompt } from '~/hooks/Input/queuedPrompt';
 import useComposerRestore from '~/hooks/Input/useComposerRestore';
 import { useChatSettings } from '~/Providers/ChatSettingsContext';
 import usePastedTextEdit from '~/hooks/Files/usePastedTextEdit';
@@ -422,10 +423,14 @@ const ChatForm = memo(function ChatForm({
     [submitMessage],
   );
   const navigate = useNavigate();
-  /** A queued message becomes the first message of a fresh chat through the same
-   *  `prompt` + `submit` query contract that deep links already use. */
+  /** Keep the user's explicit send decision in navigation state, away from URL inputs. */
   const startQueuedInNewChat = useCallback(
-    (text: string) => navigate(`/c/new?${new URLSearchParams({ prompt: text, submit: 'true' })}`),
+    (text: string) => {
+      const params = new URLSearchParams({ prompt: text, submit: 'true' });
+      navigate(`/c/new?${params}`, {
+        state: { queuedPromptId: registerQueuedPrompt(params.get('prompt') ?? '') },
+      });
+    },
     [navigate],
   );
   const { restoreReclaimedSteer, canRestoreToComposer } = useComposerRestore({

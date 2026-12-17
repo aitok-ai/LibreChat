@@ -51,6 +51,15 @@ packages' stylesheets. Two things keep it out of the rest of the page:
   @layer reset, librechat;
   ```
 
+  Styles the app keeps in layers of its own are the exception, for components it draws inside the
+  chat, such as a tool body in `slots`: between layers the one named later wins, whatever the
+  selectors. Load `standalone.css` before those styles, or, where the chat's stylesheet arrives
+  later (a panel loaded on demand), name its layer ahead of them:
+
+  ```css
+  @layer librechat; /* first, above the app's own @layer rules and imports */
+  ```
+
 Theme defaults are scoped to `.librechat`. Pass that element as the `target` of
 `ThemeProvider` from `@librechat/chat/host` to keep theme updates off the document root.
 
@@ -508,7 +517,7 @@ npm run build:data-provider
 npm run build:client-package
 cd packages/chat
 npm pack
-npm publish ./librechat-chat-0.1.0-next.2.tgz --access public --tag next
+npm publish ./librechat-chat-0.1.0-next.5.tgz --access public --tag next
 ```
 
 After the first publish, add a GitHub Actions trusted publisher in the npm package settings:
@@ -538,6 +547,13 @@ const backend = createChatBackend({ baseUrl, headers });
 
 `ChatRoot` scopes stores, translations, drag and drop, theme and portals to its `.librechat` root.
 
+To try a change before it reaches `next`, run `npm install --save-exact @librechat/chat@dev`. Each
+version bump merged to the `dev` branch is published there within minutes: `X.Y.Z-dev.N` is an
+early build of `X.Y.Z-next.N`, with the same changelog section and compatibility row. It passes
+the same packaging checks, but it can still break or change before `next`, which stays the tested
+prerelease line. Keep the version exact, because a range such as `^X.Y.Z-dev.N` also matches
+`next` releases.
+
 ### Supported public API
 
 | Entry                            | Supported exports                                          |
@@ -556,6 +572,9 @@ after installing the candidate over the previous published `next`, when one exis
 
 | Chat           | LibreChat server                                                 | React / React DOM          | TypeScript                                         |
 | -------------- | ---------------------------------------------------------------- | -------------------------- | -------------------------------------------------- |
+| `0.1.0-next.5` | Servers implementing generation protocol v2 and the routes below | 18.3.x, verified on 18.3.1 | 6.0.x with `bundler` resolution, verified on 6.0.3 |
+| `0.1.0-next.4` | Servers implementing generation protocol v2 and the routes below | 18.3.x, verified on 18.3.1 | 6.0.x with `bundler` resolution, verified on 6.0.3 |
+| `0.1.0-next.3` | Servers implementing generation protocol v2 and the routes below | 18.3.x, verified on 18.3.1 | 6.0.x with `bundler` resolution, verified on 6.0.3 |
 | `0.1.0-next.2` | Servers implementing generation protocol v2 and the routes below | 18.3.x, verified on 18.3.1 | 6.0.x with `bundler` resolution, verified on 6.0.3 |
 | `0.1.0-next.1` | Servers implementing generation protocol v2 and the routes below | 18.3.x, verified on 18.3.1 | 6.0.x with `bundler` resolution, verified on 6.0.3 |
 | `0.1.0-next.0` | Servers implementing generation protocol v2 and the routes below | 18.3.x, verified on 18.3.1 | 6.0.x with `bundler` resolution, verified on 6.0.3 |
@@ -649,16 +668,17 @@ scrolls inside it.
 
 ### `ChatPanel` props
 
-| Prop             | What it does                                                                     | Without it                          |
-| ---------------- | -------------------------------------------------------------------------------- | ----------------------------------- |
-| `baseUrl`        | The server origin and any deployment path, without `/api`                        | Required                            |
-| `headers`        | The current request headers, or a promise of them, before every request          | Required                            |
-| `sessionKey`     | A non-secret account or tenant identity; change it on account switches           | Required                            |
-| `extendPayload`  | Adds JSON fields to a send; chat-owned fields win                                | The package's payload alone         |
-| `theme`, `mode`  | The host's colors and light or dark mode, as above                               | The deployment theme, following OS  |
-| `slots`          | The host's own part bodies, such as `toolInfo`; keep the same object             | The package's cards                 |
-| `enterToSend`    | Enter sends and Shift+Enter breaks the line                                      | On                                  |
-| `messageActions` | Which actions each message offers: `true`, `false`, or one flag per action below | Every action LibreChat's view shows |
+| Prop               | What it does                                                                           | Without it                          |
+| ------------------ | -------------------------------------------------------------------------------------- | ----------------------------------- |
+| `baseUrl`          | The server origin and any deployment path, without `/api`                              | Required                            |
+| `headers`          | The current request headers, or a promise of them, before every request                | Required                            |
+| `sessionKey`       | A non-secret account or tenant identity; change it on account switches                 | Required                            |
+| `extendPayload`    | Adds JSON fields to a send; chat-owned fields win                                      | The package's payload alone         |
+| `theme`, `mode`    | The host's colors and light or dark mode, as above                                     | The deployment theme, following OS  |
+| `slots`            | The host's own part bodies, such as `toolInfo`; keep the same object                   | The package's cards                 |
+| `enterToSend`      | Enter sends and Shift+Enter breaks the line                                            | On                                  |
+| `messageActions`   | Which actions each message offers: `true`, `false`, or one flag per action below       | Every action LibreChat's view shows |
+| `showScrollButton` | `false` removes the button that returns a reader who scrolled up to the newest message | On                                  |
 
 ### Message actions
 
@@ -668,16 +688,19 @@ Each row has LibreChat's message toolbar, with the same keyboard and screen-read
 - `edit`: edits a prompt in place. Save stores the new text; Update & rerun (Ctrl/Cmd+Enter) sends
   it again under the same parent with the prompt's files, as a new branch; Escape cancels.
 - `regenerate`: asks the reply's agent for a new answer to the same prompt, as a new branch.
+- `continue`: offered on the last reply when it ended early, such as at the model's output limit.
+  It sends the reply's prompt again as a continuation, and the new answer is stored as a branch
+  beside the reply that was cut off.
 - `feedback`: thumbs up or down with a reason, unless the deployment sets `interface.feedback: false`.
-- `siblings`: steps between the branches that a rerun or a regeneration made.
+- `siblings`: steps between the branches that a rerun, a regeneration or a continuation made.
 
 ```tsx
 /* Everything but editing; `messageActions={false}` draws read-only rows. */
 <ChatPanel baseUrl={url} headers={headers} sessionKey={account} messageActions={{ edit: false }} />
 ```
 
-Not yet in the panel: read aloud, fork, delete, continue, editing a reply, and removing a file from
-an edited prompt.
+Not yet in the panel: read aloud, fork, delete, editing a reply, and removing a file from an edited
+prompt.
 
 ### Full chat migration
 

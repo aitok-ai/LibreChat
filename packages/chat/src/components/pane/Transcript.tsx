@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Button, Spinner, useLocalize } from '@librechat/client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Constants, EModelEndpoint, QueryKeys } from 'librechat-data-provider';
@@ -7,8 +7,8 @@ import type { ReactElement, ReactNode } from 'react';
 import type { ChatBackend } from '../../core/transport/backend';
 import type { ChatState } from '../../core/chat';
 import type { Carried } from './rerun';
+import { regeneration, continuation, replyAgent, replySender, carry } from './rerun';
 import { mergeAttachments } from '../../core/attachments';
-import { regeneration, replyAgent, carry } from './rerun';
 import { createEventApplier } from '../../core/apply';
 import { Approvals } from './Approvals';
 import { Chat } from '../../core/chat';
@@ -17,6 +17,9 @@ import { backendId } from './backend';
 export type ChatTranscriptState = {
   messages: TMessage[];
   recovering: boolean;
+  /** Whether a reply is running or paused. Unlike `recovering`, it stays `false` while the saved
+   *  messages reload, so it turns `true` once per turn. */
+  running: boolean;
   /**
    * Sends a turn under `parentMessageId`. A turn that replaces a prompt (an edit sent again)
    * passes that prompt as `source`, so the new one carries its files, skills and quotes.
@@ -26,6 +29,9 @@ export type ChatTranscriptState = {
   /** Regenerates the reply `messageId` names, or the reply to the prompt it names, as a new
    *  branch beside it. Resolves `false` when the chat could not take a turn now. */
   regenerate?: (messageId: string) => Promise<boolean>;
+  /** Continues the cut-off reply `messageId` names, as a new branch beside it. Resolves `false`
+   *  when the chat could not take a turn now. */
+  continue?: (messageId: string) => Promise<boolean>;
   /** Writes fields of a held message, as a saved edit or rating changes it. */
   update?: (messageId: string, fields: Partial<TMessage>) => Promise<void>;
   stop?: () => void;
@@ -49,6 +55,16 @@ export function ChatTranscript(props: ChatTranscriptProps): ReactElement {
 }
 
 const empty: TMessage[] = [];
+
+/** Writes a reply's streamed tokens once per frame, as LibreChat's chat view does. Where the page
+ *  has no frames, as in a host's tests, every token writes at once. */
+const onFrame =
+  typeof requestAnimationFrame === 'undefined'
+    ? undefined
+    : (flush: () => void) => {
+        const frame = requestAnimationFrame(flush);
+        return () => cancelAnimationFrame(frame);
+      };
 
 function Transcript({
   backend,
@@ -196,6 +212,7 @@ function Recovery({
       },
     };
     const applier = createEventApplier({
+      schedule: onFrame,
       onAttachment({ data, submission }) {
         if (disposed) return;
         const id = data.messageId ?? submission.initialResponse.messageId;
@@ -206,6 +223,16 @@ function Recovery({
           return next;
         });
       },
+      /** Every turn here runs an agent: the one the stream names, else the one this turn was sent
+       *  to. Its earlier replies carry the name the server will store with this one. */
+      author(named) {
+        const model = named ?? (foreign ? undefined : turnAgent);
+        return {
+          endpoint: EModelEndpoint.agents,
+          model,
+          sender: model ? replySender(messages, model) : undefined,
+        };
+      },
     });
     let refreshedWithoutStream = false;
     let mayBeUnsaved = false;
@@ -214,6 +241,7 @@ function Recovery({
     async function followReplacement() {
       // A successor can end before it saves a first turn. Probe even if its history is absent.
       if (!(await reconcile(true)) || disposed) return;
+      foreign = true;
       await follow.resumeStream();
     }
     function retryReplacement() {
@@ -221,6 +249,8 @@ function Recovery({
       void followReplacement();
     }
     let turnAgent: string | undefined;
+    /** Whether the generation followed is one another client started, which `turnAgent` is not. */
+    let foreign = false;
     const follow: Chat = new Chat({
       id,
       state,
@@ -244,6 +274,9 @@ function Recovery({
           refreshedWithoutStream = false;
           const result = await backend.sendMessages(request);
           if (!disposed) accepted.current = result.status !== 'replaced';
+          foreign =
+            result.status === 'replaced' ||
+            (result.status === 'stream' && result.stream.resumed === true);
           return result;
         },
         abort(request) {
@@ -256,6 +289,7 @@ function Recovery({
         const agent = target.current || replyAgent(messages, messageId);
         if (!agent) throw new Error('No agent selected');
         turnAgent = agent;
+        foreign = false;
         const turn: TPayload = {
           endpoint: EModelEndpoint.agents,
           agent_id: turnAgent,
@@ -263,9 +297,10 @@ function Recovery({
           isContinued: false,
           isTemporary: false,
         };
-        if (trigger === 'regenerate-message') {
-          const rerun = regeneration(messages, messageId);
-          if (!rerun) throw new Error('No prompt to regenerate');
+        if (trigger !== 'submit-message') {
+          const replay = trigger === 'continue-message' ? continuation : regeneration;
+          const rerun = replay(messages, messageId);
+          if (!rerun) throw new Error('No prompt to replay');
           return { payload: { ...turn, ...rerun } };
         }
         if (!input) throw new Error('No turn to send');
@@ -297,6 +332,9 @@ function Recovery({
         }
       },
       onFinish({ isSettled, isDisconnect, reconcileReason }) {
+        /* A run can end with no last frame. Words still waiting on a page frame are drawn now, so
+           they cannot land later on top of the saved reply. */
+        applier.flush();
         if (reconcileReason === 'generation_replaced') {
           setRetry(() => retryReplacement);
           if (!followedReplacement) {
@@ -325,41 +363,57 @@ function Recovery({
       applier.reset();
     };
   }, [backend, client, id, refetch, seed, sessionKey]);
-  /** A turn goes to the picked agent, or to the one the conversation's replies came from. */
-  const idle =
-    chat != null &&
-    !!(agentId || replyAgent(chat.messages)) &&
-    !refreshing &&
-    chat.connection === 'idle' &&
-    chat.status !== 'submitted' &&
-    !chat.pendingAction;
-  async function send(text: string, parentMessageId: string, source?: Carried): Promise<boolean> {
-    if (!chat || !idle) {
-      return false;
+  const reloading = useRef(refreshing);
+  reloading.current = refreshing;
+  /** The same functions for the life of the chat: every row reads them, so new ones would
+   *  re-render the whole thread. */
+  const controls = useMemo(() => {
+    if (!chat) {
+      return undefined;
     }
-    accepted.current = false;
-    carried.current = source;
-    await chat.sendMessage({ parts: [{ type: 'text', text }], metadata: { parentMessageId } });
-    return accepted.current;
-  }
-  async function regenerate(messageId: string): Promise<boolean> {
-    if (!chat || !idle) {
-      return false;
-    }
-    accepted.current = false;
-    await chat.regenerate({ messageId });
-    return accepted.current;
-  }
-  const update = chat
-    ? (messageId: string, fields: Partial<TMessage>) =>
+    /** A turn goes to the picked agent, or to the one the conversation's replies came from. */
+    const idle = () =>
+      !!(target.current || replyAgent(chat.messages)) &&
+      !reloading.current &&
+      chat.connection === 'idle' &&
+      chat.status !== 'submitted' &&
+      !chat.pendingAction;
+    return {
+      async send(text: string, parentMessageId: string, source?: Carried): Promise<boolean> {
+        if (!idle()) {
+          return false;
+        }
+        accepted.current = false;
+        carried.current = source;
+        await chat.sendMessage({ parts: [{ type: 'text', text }], metadata: { parentMessageId } });
+        return accepted.current;
+      },
+      async regenerate(messageId: string): Promise<boolean> {
+        if (!idle()) {
+          return false;
+        }
+        accepted.current = false;
+        await chat.regenerate({ messageId });
+        return accepted.current;
+      },
+      async proceed(messageId: string): Promise<boolean> {
+        if (!idle()) {
+          return false;
+        }
+        accepted.current = false;
+        await chat.continue({ messageId });
+        return accepted.current;
+      },
+      update: (messageId: string, fields: Partial<TMessage>) =>
         chat.setMessages((current) =>
           current.map((message) =>
             message.messageId === messageId ? { ...message, ...fields } : message,
           ),
-        )
-    : undefined;
-  const stop = chat && backend.abort ? () => void chat.stop().catch(() => undefined) : undefined;
-  return chat ? (
+        ),
+      stop: () => void chat.stop().catch(() => undefined),
+    };
+  }, [chat]);
+  return chat && controls ? (
     <Live
       chat={chat}
       attachments={attachments}
@@ -367,16 +421,46 @@ function Recovery({
       failed={failed}
       retry={retry}
       approvals={backend.resume != null}
-      send={backend.sendMessages ? send : undefined}
-      regenerate={backend.sendMessages ? regenerate : undefined}
-      update={update}
-      stop={stop}
+      send={backend.sendMessages ? controls.send : undefined}
+      regenerate={backend.sendMessages ? controls.regenerate : undefined}
+      proceed={backend.sendMessages ? controls.proceed : undefined}
+      update={controls.update}
+      stop={backend.abort ? controls.stop : undefined}
     >
       {children}
     </Live>
   ) : (
-    <>{children({ messages: initial, recovering: true })}</>
+    <>{children({ messages: initial, recovering: true, running: false })}</>
   );
+}
+
+/**
+ * The messages with the files their replies have streamed so far. A message keeps its copy until
+ * it or its files change, so a token re-renders the reply it belongs to and no other row.
+ */
+function useLiveMessages(
+  messages: TMessage[],
+  attachments: ReadonlyMap<string, TAttachment[]>,
+): TMessage[] {
+  const copies = useRef(new WeakMap<TMessage, { live: TAttachment[]; copy: TMessage }>());
+  return useMemo(() => {
+    if (attachments.size === 0) {
+      return messages;
+    }
+    return messages.map((message) => {
+      const live = attachments.get(message.messageId);
+      if (!live) {
+        return message;
+      }
+      const held = copies.current.get(message);
+      if (held?.live === live) {
+        return held.copy;
+      }
+      const copy = { ...message, attachments: mergeAttachments(message.attachments, live) };
+      copies.current.set(message, { live, copy });
+      return copy;
+    });
+  }, [messages, attachments]);
 }
 
 function Live({
@@ -387,6 +471,7 @@ function Live({
   retry,
   send,
   regenerate,
+  proceed,
   update,
   approvals,
   stop,
@@ -399,6 +484,7 @@ function Live({
   retry: () => void;
   send?: ChatTranscriptState['send'];
   regenerate?: ChatTranscriptState['regenerate'];
+  proceed?: ChatTranscriptState['continue'];
   update?: ChatTranscriptState['update'];
   approvals: boolean;
   stop?: ChatTranscriptState['stop'];
@@ -416,16 +502,19 @@ function Live({
     chat.connection !== 'idle' ||
     chat.status === 'submitted' ||
     chat.pendingAction != null;
-  const messages =
-    attachments.size === 0
-      ? chat.messages
-      : chat.messages.map((message) => {
-          const live = attachments.get(message.messageId);
-          return live
-            ? { ...message, attachments: mergeAttachments(message.attachments, live) }
-            : message;
-        });
-  const content = children({ messages, recovering, send, regenerate, update, stop });
+  const running =
+    chat.status === 'submitted' || chat.status === 'streaming' || chat.pendingAction != null;
+  const messages = useLiveMessages(chat.messages, attachments);
+  const content = children({
+    messages,
+    recovering,
+    running,
+    send,
+    regenerate,
+    continue: proceed,
+    update,
+    stop,
+  });
   return (
     <>
       {approvals ? <Approvals chat={chat}>{content}</Approvals> : content}
