@@ -85,11 +85,21 @@ const loadEventsRedirect = () =>
     Component: m.EventsRedirect,
   }));
 
+const loadArtifact = () =>
+  importWithRecovery(() => import('./Artifact')).then((m) => ({ Component: m.default }));
+
+const loadLibrary = () =>
+  importWithRecovery(() => import('~/components/Exhibit/library/Gate')).then((m) => ({
+    Component: m.default,
+  }));
+
 const loadSearch = () =>
   importWithRecovery(() => import('./Search')).then((m) => ({ Component: m.default }));
 
+/** Chooses between Marketplace v2 and the v1 page by the startup flag, so every
+ *  `/workspace/marketplace` address has one owner. */
 const loadMarketplace = () =>
-  importWithRecovery(() => import('./Marketplace')).then((m) => ({ Component: m.default }));
+  importWithRecovery(() => import('./MarketplaceV2')).then((m) => ({ Component: m.default }));
 
 const loadLeaderboard = () =>
   importWithRecovery(() => import('~/components/ui/Leaderboard')).then((m) => ({
@@ -163,6 +173,15 @@ export const router = createBrowserRouter(
       path: 'channels/link/result',
       lazy: () =>
         importWithRecovery(() => import('./ChannelLinkResult')).then((m) => ({
+          Component: m.default,
+        })),
+      errorElement: <RouteErrorBoundary />,
+    },
+    {
+      /** A public link of an artifact. Outside sign-in, like a shared chat. */
+      path: 'share/artifact/:linkId',
+      lazy: () =>
+        importWithRecovery(() => import('~/components/Exhibit/public/Page')).then((m) => ({
           Component: m.default,
         })),
       errorElement: <RouteErrorBoundary />,
@@ -266,6 +285,14 @@ export const router = createBrowserRouter(
                   lazy: loadSearch,
                 },
                 {
+                  path: 'a/:artifactId',
+                  lazy: loadArtifact,
+                },
+                {
+                  path: 'workspace/artifacts',
+                  lazy: loadLibrary,
+                },
+                {
                   path: 'workspace/projects',
                   lazy: loadProjectsView,
                 },
@@ -280,6 +307,22 @@ export const router = createBrowserRouter(
                 {
                   path: 'workspace/marketplace',
                   lazy: loadMarketplace,
+                },
+                {
+                  path: 'workspace/marketplace/l/:slug',
+                  lazy: loadMarketplace,
+                },
+                {
+                  path: 'workspace/marketplace/v2',
+                  element: <Moved to="/workspace/marketplace" />,
+                },
+                {
+                  path: 'workspace/marketplace/v2/l/:slug',
+                  element: <Moved to="/workspace/marketplace/l/:slug" />,
+                },
+                {
+                  path: 'workspace/marketplace/v2/review',
+                  element: <Moved to="/workspace/marketplace/review" />,
                 },
                 {
                   path: 'workspace/marketplace/:category',

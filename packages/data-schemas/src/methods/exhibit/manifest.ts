@@ -2,15 +2,18 @@ import { createHash } from 'node:crypto';
 import type {
   ArtifactInputFailure,
   ArtifactFileInput,
+  ArtifactContent,
   IArtifactVersion,
   ArtifactLimits,
   ArtifactResult,
+  ArtifactOrigin,
   IArtifactFile,
   ArtifactKind,
 } from '~/types/exhibit';
 import {
   ARTIFACT_LABEL_MAX_LENGTH,
   ARTIFACT_TITLE_MAX_LENGTH,
+  ARTIFACT_REASON_MAX_LENGTH,
   ARTIFACT_DESCRIPTION_MAX_LENGTH,
 } from '~/schema/exhibit';
 
@@ -19,7 +22,7 @@ const PATH_MAX_LENGTH = 500;
 /** Text up to this size is stored in the database. It decides where content lives, nothing visible. */
 export const INLINE_CONTENT_MAX_BYTES: number = 64 * 1024;
 
-export type AddedFile = Omit<IArtifactFile, 'blobId'> & { content: string };
+export type AddedFile = Omit<IArtifactFile, 'blobId'> & { content: ArtifactContent };
 
 export interface Manifest {
   /** Files carried over unchanged from the source version. */
@@ -65,6 +68,21 @@ export function parseLabel(label: string): InputResult<string> {
     return fail('invalid_label');
   }
   return { ok: true, value };
+}
+
+/** A blank reason counts as none. */
+export function parseOrigin(
+  origin: ArtifactOrigin | undefined,
+): InputResult<ArtifactOrigin | undefined> {
+  if (origin?.reason === undefined) {
+    return { ok: true, value: origin };
+  }
+  const { reason: text, ...rest } = origin;
+  const reason = text.trim();
+  if (reason.length > ARTIFACT_REASON_MAX_LENGTH) {
+    return fail('invalid_reason');
+  }
+  return { ok: true, value: reason ? { ...rest, reason } : rest };
 }
 
 /** Paths that differ only by case or Unicode form would collide once written to some disks. */
@@ -128,7 +146,6 @@ export function buildManifest(params: {
   if (kept.size + files.length > limits.files) {
     return fail('too_many_files');
   }
-  const maxSize = Math.min(limits.fileSize, INLINE_CONTENT_MAX_BYTES);
   const added: AddedFile[] = [];
   for (const file of files) {
     if (!isSafeArtifactPath(file.path)) {
@@ -138,8 +155,8 @@ export function buildManifest(params: {
     if (keys.has(key)) {
       return fail('duplicate_path', file.path);
     }
-    const size = Buffer.byteLength(file.content, 'utf8');
-    if (size > maxSize) {
+    const size = Buffer.byteLength(file.content);
+    if (size > limits.fileSize) {
       return fail('file_too_large', file.path);
     }
     keys.add(key);
@@ -149,7 +166,7 @@ export function buildManifest(params: {
       path: file.path,
       content: file.content,
       size,
-      sha256: createHash('sha256').update(file.content, 'utf8').digest('hex'),
+      sha256: createHash('sha256').update(file.content).digest('hex'),
     });
   }
 

@@ -51,10 +51,12 @@ async function* cleanupCursorBatches<Row>(
 }
 
 export type StoppedSkillUploadRecovery =
-  { status: 'missing' | 'changed' } | { status: 'recovered'; state: 'committed' | 'abandoned' };
+  | { status: 'missing' | 'changed' }
+  | { status: 'recovered'; state: 'committed' | 'abandoned' };
 
 export type StoppedSkillUploadCleanupHoldRecovery =
-  { status: 'missing' | 'changed' } | { status: 'recovered'; cleanup: boolean };
+  | { status: 'missing' | 'changed' }
+  | { status: 'recovered'; cleanup: boolean };
 
 export interface SkillLifecycleMethods {
   beginSkillDeletion: (id: string) => Promise<ISkillDeletion | null>;
@@ -156,7 +158,7 @@ export function createSkillLifecycleMethods(
         // it in the same write as the deletion mark releases the public name
         // under the existing unique index, without an index migration.
         { $set: { name: `__deleted__${id}`, deletingAt: new Date(), deletionNeedsJournal: true } },
-        { new: true },
+        { returnDocument: 'after' },
       )
       .lean()) as SkillRow | null;
     const existing = skill ?? ((await skillModel().findById(skillId).lean()) as SkillRow | null);
@@ -175,7 +177,7 @@ export function createSkillLifecycleMethods(
               startedAt: existing.deletingAt,
             },
           },
-          { upsert: true, new: true },
+          { upsert: true, returnDocument: 'after' },
         )
         .lean(),
     )) as ISkillDeletion;

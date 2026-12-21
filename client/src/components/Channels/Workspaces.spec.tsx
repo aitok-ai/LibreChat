@@ -186,7 +186,9 @@ test('disconnect requires confirmation and refreshes the org workspace state', a
   const appReads = jest.mocked(dataService.getSlackApps).mock.calls.length;
   await user.click(await workspaceAction('com_ui_slack_workspaces_disconnect'));
   expect(disconnect).not.toHaveBeenCalled();
-  const confirmation = screen.getByRole('dialog', { name: 'com_ui_slack_workspaces_disconnect' });
+  const confirmation = screen.getByRole('alertdialog', {
+    name: 'com_ui_slack_workspaces_disconnect',
+  });
   await user.click(
     within(confirmation).getByRole('button', { name: 'com_ui_slack_workspaces_disconnect' }),
   );
@@ -199,10 +201,41 @@ test('disconnect requires confirmation and refreshes the org workspace state', a
     screen.queryByRole('button', { name: 'com_ui_slack_reconnect_named' }),
   ).not.toBeInTheDocument();
   expect(
-    screen.queryByRole('dialog', {
+    screen.queryByRole('alertdialog', {
       name: /com_ui_slack_workspaces_disconnect|com_ui_slack_workspaces_remove/,
     }),
   ).not.toBeInTheDocument();
+});
+
+test('a finished disconnect closes both dialogs and returns focus before the list is read again', async () => {
+  const user = userEvent.setup();
+  await page();
+  await user.click(await workspaceAction('com_ui_slack_workspaces_disconnect'));
+  let answer = () => {};
+  list.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        answer = () => resolve(response);
+      }),
+  );
+  await user.click(
+    within(
+      screen.getByRole('alertdialog', { name: 'com_ui_slack_workspaces_disconnect' }),
+    ).getByRole('button', { name: 'com_ui_slack_workspaces_disconnect' }),
+  );
+  await waitFor(() =>
+    expect(
+      screen.queryByRole('alertdialog', { name: 'com_ui_slack_workspaces_disconnect' }),
+    ).not.toBeInTheDocument(),
+  );
+  expect(screen.queryByRole('dialog', { name: 'Engineering' })).not.toBeInTheDocument();
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'com_ui_slack_manage_named' })).toHaveFocus(),
+  );
+  await act(async () => answer());
+  expect(
+    await screen.findByRole('img', { name: 'com_ui_slack_workspaces_disconnected' }),
+  ).toBeInTheDocument();
 });
 
 test('only admins can confirm removal of a disconnected workspace', async () => {
@@ -211,14 +244,15 @@ test('only admins can confirm removal of a disconnected workspace', async () => 
   const { client } = await page();
   await user.click(await workspaceAction('com_ui_slack_workspaces_remove'));
   expect(dataService.removeSlackWorkspace).not.toHaveBeenCalled();
-  expect(
-    screen.getByRole('dialog', { name: 'com_ui_slack_workspaces_remove' }),
-  ).toBeInTheDocument();
+  const confirmation = screen.getByRole('alertdialog', {
+    name: 'com_ui_slack_workspaces_remove',
+  });
+  expect(confirmation).toBeInTheDocument();
   expect(screen.getAllByRole('button', { name: 'com_ui_slack_workspaces_remove' })).toHaveLength(1);
-  await user.click(screen.getByRole('button', { name: 'Cancel' }));
+  await user.click(within(confirmation).getByRole('button', { name: /cancel/i }));
   await waitFor(() =>
     expect(
-      screen.queryByRole('dialog', {
+      screen.queryByRole('alertdialog', {
         name: /com_ui_slack_workspaces_disconnect|com_ui_slack_workspaces_remove/,
       }),
     ).not.toBeInTheDocument(),
@@ -227,7 +261,7 @@ test('only admins can confirm removal of a disconnected workspace', async () => 
   await user.click(await workspaceAction('com_ui_slack_workspaces_remove'));
   await user.click(
     within(
-      screen.getByRole('dialog', {
+      screen.getByRole('alertdialog', {
         name: /com_ui_slack_workspaces_disconnect|com_ui_slack_workspaces_remove/,
       }),
     ).getByRole('button', {
@@ -264,7 +298,7 @@ test('keeps the confirmed revision when workspace metadata changes before discon
   disconnect.mockRejectedValueOnce(new Error('Workspace changed'));
   await user.click(
     within(
-      screen.getByRole('dialog', {
+      screen.getByRole('alertdialog', {
         name: /com_ui_slack_workspaces_disconnect|com_ui_slack_workspaces_remove/,
       }),
     ).getByRole('button', {
@@ -274,7 +308,7 @@ test('keeps the confirmed revision when workspace metadata changes before discon
   await waitFor(() => expect(disconnect).toHaveBeenLastCalledWith('workspace-1', 'revision-1'));
   await waitFor(() =>
     expect(
-      screen.queryByRole('dialog', {
+      screen.queryByRole('alertdialog', {
         name: /com_ui_slack_workspaces_disconnect|com_ui_slack_workspaces_remove/,
       }),
     ).not.toBeInTheDocument(),
@@ -282,7 +316,7 @@ test('keeps the confirmed revision when workspace metadata changes before discon
   await user.click(await workspaceAction('com_ui_slack_workspaces_disconnect'));
   await user.click(
     within(
-      screen.getByRole('dialog', {
+      screen.getByRole('alertdialog', {
         name: /com_ui_slack_workspaces_disconnect|com_ui_slack_workspaces_remove/,
       }),
     ).getByRole('button', {
@@ -471,10 +505,10 @@ test('a grant for an app no longer configured remains removable and is not prese
   expect(await workspaceAction('com_ui_slack_workspaces_disconnect')).toBeEnabled();
 });
 
-test('explains the storage requirement without displaying a remote error body', async () => {
+test('reports a failed connection without displaying a remote error body', async () => {
   connect.mockRejectedValueOnce({
     isAxiosError: true,
-    response: { data: { error: { code: 'transactions_unavailable' }, private: 'not-for-display' } },
+    response: { data: { error: { code: 'unavailable' }, private: 'not-for-display' } },
   });
   const user = userEvent.setup();
   response.workspaces = [];
@@ -482,7 +516,7 @@ test('explains the storage requirement without displaying a remote error body', 
   await user.click(
     await screen.findByRole('button', { name: /com_ui_slack_workspaces_connect(?:_another)?/ }),
   );
-  await screen.findByText('com_ui_channels_transaction_required');
+  await screen.findByText('com_ui_slack_workspaces_error');
   expect(screen.queryByText('not-for-display')).not.toBeInTheDocument();
 });
 
@@ -513,17 +547,58 @@ test('a workspace row is a dot, a name and Manage, with its actions in its dialo
   await waitFor(() => expect(connect).toHaveBeenCalledWith('workspace-1', undefined));
 });
 
+test('a workspace without a scope the settings need asks for a reconnect', async () => {
+  const user = userEvent.setup();
+  response = {
+    ...response,
+    workspaces: [{ ...workspace, missingScopes: ['assistant:write'] }],
+  };
+  await page();
+  const row = await screen.findByRole('listitem', { name: 'Engineering' });
+  expect(within(row).getByRole('img', { name: 'com_ui_slack_workspaces_reinstall' })).toBeVisible();
+  await user.click(within(row).getByRole('button', { name: 'com_ui_slack_manage_named' }));
+  const dialog = await screen.findByRole('dialog', { name: 'Engineering' });
+  expect(within(dialog).getByText('com_ui_slack_workspaces_reinstall_info')).toBeVisible();
+  await user.click(within(dialog).getByRole('button', { name: 'com_ui_slack_reconnect_named' }));
+  await waitFor(() => expect(connect).toHaveBeenCalledWith('workspace-1', undefined));
+});
+
+test.each([
+  ['with every scope', ['chat:write', 'assistant:write']],
+  // Without native sessions the server names no missing scope, although assistant:write is absent.
+  ['without the agent scope while native sessions are off', ['chat:write']],
+])('a workspace %s shows no reconnect notice', async (_name, scopes) => {
+  const user = userEvent.setup();
+  response = { ...response, workspaces: [{ ...workspace, scopes }] };
+  await page();
+  const row = await screen.findByRole('listitem', { name: 'Engineering' });
+  expect(within(row).getByRole('img', { name: 'com_ui_slack_workspaces_active' })).toBeVisible();
+  await user.click(within(row).getByRole('button', { name: 'com_ui_slack_manage_named' }));
+  const dialog = await screen.findByRole('dialog', { name: 'Engineering' });
+  expect(within(dialog).queryByText('com_ui_slack_workspaces_reinstall_info')).toBeNull();
+});
+
 test('closing a workspace dialog after a cancelled confirmation returns focus to its Manage row', async () => {
   const user = userEvent.setup();
   await page();
   const manage = await screen.findByRole('button', { name: 'com_ui_slack_manage_named' });
   await user.click(manage);
   await user.click(await workspaceAction('com_ui_slack_workspaces_disconnect'));
-  await user.click(screen.getByRole('button', { name: 'Cancel' }));
-  await waitFor(() =>
-    expect(screen.queryByRole('dialog', { name: 'com_ui_slack_workspaces_disconnect' })).toBeNull(),
+  await user.click(
+    within(
+      screen.getByRole('alertdialog', { name: 'com_ui_slack_workspaces_disconnect' }),
+    ).getByRole('button', { name: /cancel/i }),
   );
-  await user.keyboard('{Escape}');
+  await waitFor(() =>
+    expect(
+      screen.queryByRole('alertdialog', { name: 'com_ui_slack_workspaces_disconnect' }),
+    ).toBeNull(),
+  );
+  await user.click(
+    within(screen.getByRole('dialog', { name: 'Engineering' })).getByRole('button', {
+      name: 'Close',
+    }),
+  );
   await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Engineering' })).toBeNull());
   expect(await screen.findByRole('button', { name: 'com_ui_slack_manage_named' })).toHaveFocus();
 });
@@ -534,10 +609,9 @@ test('a failed disconnect is reported inside the workspace dialog', async () => 
   await page();
   await user.click(await workspaceAction('com_ui_slack_workspaces_disconnect'));
   await user.click(
-    within(screen.getByRole('dialog', { name: 'com_ui_slack_workspaces_disconnect' })).getByRole(
-      'button',
-      { name: 'com_ui_slack_workspaces_disconnect' },
-    ),
+    within(
+      screen.getByRole('alertdialog', { name: 'com_ui_slack_workspaces_disconnect' }),
+    ).getByRole('button', { name: 'com_ui_slack_workspaces_disconnect' }),
   );
   const dialog = await screen.findByRole('dialog', { name: 'Engineering' });
   expect(await within(dialog).findByRole('alert')).toBeInTheDocument();
@@ -705,4 +779,27 @@ test('owns the retry popup before awaiting retirement and closes it on unmount',
   expect(retryPopup.close).toHaveBeenCalled();
   await act(async () => retire());
   expect(connect).toHaveBeenCalledTimes(1);
+});
+
+test('COOP-severed popup reporting closed after navigation does not cancel the pending install', async () => {
+  const user = userEvent.setup();
+  response.workspaces = [];
+  await page();
+  await user.click(
+    await screen.findByRole('button', { name: /com_ui_slack_workspaces_connect(?:_another)?/ }),
+  );
+  await waitFor(() => expect(popup.location.href).not.toBe(''));
+  popup.closed = true;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(cancel).not.toHaveBeenCalled();
+  expect(screen.getByText('com_ui_slack_workspaces_waiting')).toBeInTheDocument();
+  act(() => {
+    channels[0]?.onmessage?.({
+      data: { outcome: 'succeeded', flowId: 'this-flow' },
+    } as MessageEvent);
+  });
+  await waitFor(() =>
+    expect(screen.queryByText('com_ui_slack_workspaces_waiting')).not.toBeInTheDocument(),
+  );
+  expect(cancel).not.toHaveBeenCalled();
 });

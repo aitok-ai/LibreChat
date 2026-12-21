@@ -36,12 +36,15 @@ jest.mock('~/server/services/Channels', () => {
     'prepareResponse',
     'bindResponse',
     'cancel',
+    'retry',
     'review',
     'submitReview',
     'plan',
     'planProgress',
     'beginProgress',
     'settleProgress',
+    'beginPreview',
+    'settlePreview',
     'reconcileProgress',
     'reconcileDelivery',
     'begin',
@@ -52,9 +55,17 @@ jest.mock('~/server/services/Channels', () => {
   ];
   return {
     ...Object.fromEntries(
-      ['list', 'create', 'manifest', 'update', 'remove', 'bundle', 'getThread', 'putThread'].map(
-        (name) => [name, handler(name)],
-      ),
+      [
+        'list',
+        'create',
+        'manifest',
+        'update',
+        'remove',
+        'bundle',
+        'started',
+        'getThread',
+        'putThread',
+      ].map((name) => [name, handler(name)]),
     ),
     runs: Object.fromEntries(names.map((name) => [name, handler(name)])),
     identityHandlers: Object.fromEntries(
@@ -118,12 +129,15 @@ it.each([
   ['post', '/run/response/prepare', 'prepareResponse'],
   ['post', '/run/response/bind', 'bindResponse'],
   ['post', '/run/cancel', 'cancel'],
+  ['post', '/run/retry', 'retry'],
   ['post', '/run/review', 'review'],
   ['post', '/run/review/decision', 'submitReview'],
   ['post', '/run/plan', 'plan'],
   ['post', '/run/progress/plan', 'planProgress'],
   ['post', '/run/progress/begin', 'beginProgress'],
   ['post', '/run/progress/settle', 'settleProgress'],
+  ['post', '/run/preview/begin', 'beginPreview'],
+  ['post', '/run/preview/settle', 'settlePreview'],
   ['post', '/run/progress/reconcile', 'reconcileProgress'],
   ['post', '/run/delivery/begin', 'begin'],
   ['post', '/run/delivery/settle', 'settle'],
@@ -134,6 +148,15 @@ it.each([
 ])('routes %s /runs%s to the guarded %s handler', async (method, suffix, handler) => {
   const result = await request(app)[method](`/channels/service/channel/runs${suffix}`).expect(200);
   expect(result.body).toEqual({ handler });
+});
+
+it('mounts the bound gateway bundle and its start report', async () => {
+  const bundle = await request(app).get('/channels/service/slack/tenant/channel').expect(200);
+  expect(bundle.body).toEqual({ handler: 'bundle' });
+  const started = await request(app)
+    .post('/channels/service/slack/tenant/channel/started')
+    .expect(200);
+  expect(started.body).toEqual({ handler: 'started' });
 });
 
 it('mounts feedback and service-side actor confirmation separately', async () => {

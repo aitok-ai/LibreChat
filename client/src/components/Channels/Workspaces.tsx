@@ -1,8 +1,23 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { MutationKeys, QueryKeys, dataService } from 'librechat-data-provider';
-import { Alert, Button, OGDialog, OGDialogTemplate, SlackIcon, Spinner } from '@librechat/client';
+import {
+  Alert,
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  Button,
+  OGDialog,
+  OGDialogTemplate,
+  SlackIcon,
+  Spinner,
+} from '@librechat/client';
 import type { SlackWorkspace } from 'librechat-data-provider';
+import type { Tone } from './discord/Icon';
 import { watchOAuthSettlements } from '~/data-provider/PullRequest/signIn';
 import { ScrollSentinel, ErrorCard } from '~/components/ui';
 import { useSlackWorkspaces } from './useSlackWorkspaces';
@@ -15,6 +30,7 @@ import Apps from './Apps';
 
 function workspaceStatusLabel(workspace: SlackWorkspace, configured?: boolean) {
   if (workspace.status === 'disconnected') return 'com_ui_slack_workspaces_disconnected';
+  if (configured && workspace.missingScopes?.length) return 'com_ui_slack_workspaces_reinstall';
   if (configured) return 'com_ui_slack_workspaces_active';
   return 'com_ui_slack_workspaces_unavailable';
 }
@@ -75,8 +91,14 @@ function OwnedWorkspaces({ principalKey }: { principalKey: string }) {
       workspace.status === 'disconnected'
         ? dataService.removeSlackWorkspace(workspace.workspaceId, workspace.revision)
         : dataService.disconnectSlackWorkspace(workspace.workspaceId, workspace.revision),
-    onSuccess: () => setManaging(null),
-    onSettled: async () => {
+    /* A finished action closes both dialogs at once, and the list catches up behind them. */
+    onSuccess: () => {
+      setConfirm(null);
+      setManaging(null);
+      void refresh();
+    },
+    /* A failed one stays until the list is read again, so a retry carries the current revision. */
+    onError: async () => {
       try {
         await refresh();
       } finally {
@@ -205,6 +227,7 @@ function OwnedWorkspaces({ principalKey }: { principalKey: string }) {
           void failAttempt(current);
           void refresh();
         }, result.expiresInSeconds * 1000);
+        // Do not poll popup.closed after navigating cross-origin: COOP same-origin severs the handle while OAuth is still open.
         if (current.popup) current.popup.location.href = result.url;
       },
       () => {
@@ -263,12 +286,15 @@ function OwnedWorkspaces({ principalKey }: { principalKey: string }) {
   const workspaceRow = (workspace: SlackWorkspace) => {
     const disconnected = workspace.status === 'disconnected';
     const name = workspace.teamName;
+    let tone: Tone = activeTone;
+    if (disconnected) tone = 'neutral';
+    else if (workspace.missingScopes?.length) tone = 'warning';
     return (
       <Entry
         key={workspace.workspaceId}
         name={name}
         status={{
-          tone: disconnected ? 'neutral' : activeTone,
+          tone,
           label: localize(workspaceStatusLabel(workspace, first?.configured)),
         }}
         label={localize('com_ui_slack_manage_named', { 0: `${name} (${workspace.workspaceId})` })}
@@ -367,7 +393,8 @@ function OwnedWorkspaces({ principalKey }: { principalKey: string }) {
         <OGDialogTemplate
           className="max-w-xl"
           title={managed?.teamName ?? ''}
-          headerClassName="text-start [overflow-wrap:anywhere]"
+          headerClassName="me-10 text-start [overflow-wrap:anywhere]"
+          showCloseButton
           showCancelButton={false}
           footerClassName="hidden"
           onCloseAutoFocus={(event) => {
@@ -383,6 +410,15 @@ function OwnedWorkspaces({ principalKey }: { principalKey: string }) {
                     {localize(channelErrorLabel(retire.error, 'com_ui_slack_workspaces_error'))}
                   </Alert>
                 )}
+                {first?.configured &&
+                managed.status !== 'disconnected' &&
+                managed.missingScopes?.length ? (
+                  <Alert variant="warning">
+                    {localize('com_ui_slack_workspaces_reinstall_info', {
+                      0: managed.missingScopes.join(', '),
+                    })}
+                  </Alert>
+                ) : null}
                 {first?.configured && managed.status !== 'disconnected' && (
                   <BotManagers workspace={managed} principalKey={principalKey} disabled={busy} />
                 )}
@@ -429,27 +465,39 @@ function OwnedWorkspaces({ principalKey }: { principalKey: string }) {
           }
         />
       </OGDialog>
-      <OGDialog
-        triggerRef={actionRef}
+      <AlertDialog
         open={confirm !== null && first?.canManage === true}
         onOpenChange={(open) => {
           if (!open && !retire.isLoading) setConfirm(null);
         }}
       >
-        <OGDialogTemplate
-          className="max-w-md"
-          footerClassName="sm:justify-between"
-          title={localize(confirmAction)}
-          description={confirm?.teamName}
-          main={<p className="text-text-secondary text-sm">{localize(confirmLabel)}</p>}
-          cancelDisabled={retire.isLoading}
+        <AlertDialogContent
+          className="w-11/12 max-w-md"
           onCloseAutoFocus={(event) => {
             event.preventDefault();
             if (actionRef.current?.isConnected) actionRef.current.focus();
+            else if (workspaceRef.current?.isConnected) workspaceRef.current.focus();
             else if (settingsRef.current?.isConnected) settingsRef.current.focus();
             else headingRef.current?.focus();
           }}
-          selection={
+        >
+          <AlertDialogHeader>
+            <AlertDialogTitle>{localize(confirmAction)}</AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-1 text-sm">
+                {confirm?.teamName && (
+                  <p className="text-text-primary font-medium">{confirm.teamName}</p>
+                )}
+                <p className="text-text-secondary">{localize(confirmLabel)}</p>
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel asChild className="mt-0">
+              <Button type="button" variant="outline" disabled={retire.isLoading}>
+                {localize('com_ui_cancel')}
+              </Button>
+            </AlertDialogCancel>
             <Button
               type="button"
               variant="destructive"
@@ -462,9 +510,9 @@ function OwnedWorkspaces({ principalKey }: { principalKey: string }) {
               {retire.isLoading && <Spinner className="size-4" aria-hidden="true" />}
               {localize(confirmAction)}
             </Button>
-          }
-        />
-      </OGDialog>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </>
   );
   return (

@@ -3,6 +3,7 @@ const {
   logger,
   runAsSystem,
   tenantStorage,
+  createConnections,
   createSubscriptions,
 } = require('@librechat/data-schemas');
 const {
@@ -438,12 +439,12 @@ const followUserController = async (req, res) => {
             [`following.${otherUser.id}`]: { name: otherUser.name, username: otherUser.username },
           },
         },
-        { new: true, upsert: false },
+        { returnDocument: 'after', upsert: false },
       );
       dbResponse = await User.findByIdAndUpdate(
         otherUser.id,
         { $set: { [`followers.${user.id}`]: { name: user.name, username: user.username } } },
-        { new: true, upsert: false },
+        { returnDocument: 'after', upsert: false },
       );
     } else {
       await User.findByIdAndUpdate(
@@ -451,12 +452,12 @@ const followUserController = async (req, res) => {
         {
           $unset: { [`following.${otherUser.id}`]: '' },
         },
-        { new: true, upsert: false },
+        { returnDocument: 'after', upsert: false },
       );
       dbResponse = await User.findByIdAndUpdate(
         otherUser.id,
         { $unset: { [`followers.${user.id}`]: '' } },
-        { new: true, upsert: false },
+        { returnDocument: 'after', upsert: false },
       );
     }
     // Returns the updated profile page user
@@ -541,6 +542,7 @@ const deleteUserController = async (req, res) => {
         tenantId,
         checkpointer: appConfig?.endpoints?.agents?.checkpointer,
         fileConfig: appConfig?.fileConfig,
+        reportRecountAttempts: appConfig?.config?.marketplace?.moderation?.reportRecountAttempts,
         ragEnabled: isRagEnabled(process.env.RAG_API_URL),
       },
       {
@@ -548,6 +550,7 @@ const deleteUserController = async (req, res) => {
         openCheckpointDeletion,
         deleteSharedLinks: (id) => deleteAllSharedLinksWithCleanup(id, { awaitCleanup: true }),
         deleteSubscriptions: (id) => createSubscriptions(mongoose).purge(id),
+        withdrawTokenConnections: (id) => createConnections(mongoose).withdrawAdded(id),
         deleteStoredFiles: (files) =>
           processDeleteRequest({
             req: Object.assign(Object.create(req), { body: {}, config: appConfig }),

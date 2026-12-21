@@ -318,11 +318,6 @@
       "count": 8
     }
   },
-  "client/src/components/MCP/MCPServerMenuItem.tsx": {
-    "shadcn/no-restyle": {
-      "count": 1
-    }
-  },
   "client/src/components/MCP/MCPServerStatusIcon.tsx": {
     "shadcn/no-restyle": {
       "count": 10
@@ -462,11 +457,6 @@
       "count": 1
     }
   },
-  "client/src/components/Projects/ProjectCreateDialog.tsx": {
-    "shadcn/no-restyle": {
-      "count": 1
-    }
-  },
   "client/src/components/Prompts/buttons/AdvancedSwitch.tsx": {
     "shadcn/no-restyle": {
       "count": 2
@@ -518,11 +508,6 @@
       "count": 1
     }
   },
-  "client/src/components/SharePoint/SharePointPickerDialog.tsx": {
-    "shadcn/no-restyle": {
-      "count": 4
-    }
-  },
   "client/src/components/Sharing/GenericGrantAccessDialog.tsx": {
     "shadcn/require-static-classes": {
       "count": 2
@@ -530,11 +515,6 @@
   },
   "client/src/components/Sharing/PeoplePicker/SearchPicker.tsx": {
     "shadcn/no-inline-styles": {
-      "count": 1
-    }
-  },
-  "client/src/components/Sharing/PublicSharingToggle.tsx": {
-    "shadcn/no-restyle": {
       "count": 1
     }
   },
@@ -579,11 +559,6 @@
   "client/src/components/SidePanel/Agents/AgentTool.tsx": {
     "shadcn/no-restyle": {
       "count": 7
-    }
-  },
-  "client/src/components/SidePanel/Agents/FileContext.tsx": {
-    "design/disabled-recipe": {
-      "count": 1
     }
   },
   "client/src/components/SidePanel/Agents/MCPIcon.tsx": {
@@ -811,7 +786,7 @@
   },
   "client/src/components/ui/AdminSettingsDialog.tsx": {
     "shadcn/no-restyle": {
-      "count": 3
+      "count": 2
     },
     "shadcn/require-static-classes": {
       "count": 1

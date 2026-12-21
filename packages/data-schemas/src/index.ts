@@ -12,6 +12,8 @@ export * from './schema';
 export * from './utils';
 export * from './roles/changes';
 export { createModels } from './models';
+export { isArtifactCursor } from './methods/exhibit/read';
+export { ARTIFACT_TITLE_MAX_LENGTH } from './schema/exhibit';
 export {
   createSearchSourceStorage,
   createSearchOwnerReader,
@@ -213,6 +215,8 @@ export {
   TRASH_SORT_FIELDS,
   SORT_ORDERS,
   ChatProjectError,
+  MAX_LISTING_JOB_ATTEMPTS,
+  COUNTED_INSTALL_STATES,
   parseAvailableProjectFilesCursor,
   MAX_AVAILABLE_PROJECT_FILES_LIMIT,
   DEFAULT_AVAILABLE_PROJECT_FILES_LIMIT,

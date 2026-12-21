@@ -1,12 +1,17 @@
 import { nanoid } from 'nanoid';
+import { createHash } from 'node:crypto';
 import type { Model, QueryFilter, Types } from 'mongoose';
 import type {
+  ReserveArtifactObject,
+  ArtifactContent,
+  ArtifactOrigin,
   PublishArtifactInput,
+  ArtifactPublication,
   CreateArtifactInput,
   LeanArtifactVersion,
-  ArtifactSnapshot,
   IArtifactVersion,
   LeanArtifactBlob,
+  ArtifactObject,
   ArtifactLimits,
   ArtifactResult,
   IArtifactBlob,
@@ -16,10 +21,27 @@ import type {
 } from '~/types/exhibit';
 import type { AddedFile, Manifest } from './manifest';
 import type { ExhibitReadMethods } from './read';
-import { buildManifest, parseDescription, parseLabel, parseTitle } from './manifest';
+import {
+  INLINE_CONTENT_MAX_BYTES,
+  parseDescription,
+  buildManifest,
+  parseLabel,
+  parseOrigin,
+  parseTitle,
+} from './manifest';
+import { asTombstone, countLabelled, isVersionPublished } from './read';
 import { getSafeErrorFields } from '~/utils/errors';
-import { countLabelled } from './read';
+import { PURGE_DELAY_MS } from './collect';
+import { releaseLinked } from './link';
 import logger from '~/config/winston';
+
+/*
+ * The times here and in `collect.ts` are constants, not settings. The lease has to outlast
+ * the writer limit plus the longest single upload, and the purge delay has to outlast the
+ * writer limit. Each is written by one server and relied on by another, so the rules also
+ * have to hold between servers that run with different configuration. A value that breaks
+ * them does not slow anything down: it orphans content or removes content still in use.
+ */
 
 /** How long the collector leaves content alone after a writer stored or reused it. */
 export const BLOB_LEASE_MS: number = 60 * 60 * 1000;
@@ -37,23 +59,41 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(
 interface Draft {
   artifact: LeanArtifact;
   manifest: Manifest;
-  user: Types.ObjectId;
+  user: string | Types.ObjectId;
   label?: string;
   title?: string;
   /** Set when files are carried over from a version other than the live one. */
   restoredFrom?: number;
+  callKey?: string;
+  origin?: ArtifactOrigin;
+  reserve?: ReserveArtifactObject;
 }
 
+/** The same for every repetition, so that the unique index on the id stops a second artifact. */
+const idOfCall = (key: string): string =>
+  `artifact_${createHash('sha256').update(key).digest('base64url').slice(0, 21)}`;
+
+/** Without a place for large content, a file has to fit in the database. */
+const withStorage = (limits: ArtifactLimits, reserve?: ReserveArtifactObject): ArtifactLimits =>
+  reserve ? limits : { ...limits, fileSize: Math.min(limits.fileSize, INLINE_CONTENT_MAX_BYTES) };
+
 export interface ExhibitPublishMethods {
-  /** Creates an artifact with its first version. The caller grants ownership afterwards. */
+  /**
+   * Creates an artifact with its first version. The caller grants ownership afterwards, also
+   * when the result is `replayed`: the first call may have ended before it did.
+   */
   createArtifact: (
     input: CreateArtifactInput,
     limits: ArtifactLimits,
-  ) => Promise<ArtifactResult<ArtifactSnapshot>>;
+    reserve?: ReserveArtifactObject,
+  ) => Promise<ArtifactResult<ArtifactPublication>>;
   publishArtifact: (
     input: PublishArtifactInput,
     limits: ArtifactLimits,
-  ) => Promise<ArtifactResult<ArtifactSnapshot>>;
+    reserve?: ReserveArtifactObject,
+  ) => Promise<ArtifactResult<ArtifactPublication>>;
+  /** Whether this user's call has made an artifact before, finished or not. */
+  hasCreatedArtifact: (author: string, callKey: string) => Promise<boolean>;
   /** Hides an artifact and blocks every publish in progress. Content is removed separately. */
   tombstoneArtifact: (artifactId: string) => Promise<LeanArtifact | null>;
 }
@@ -91,11 +131,52 @@ export function createExhibitPublishMethods(
     return reserved?.lastNumber ?? null;
   }
 
+  /**
+   * Writes content that does not fit in the database. The rows already name the objects,
+   * so whatever a failure leaves behind is found when their lease runs out. No write starts
+   * after the first failure or after the writer limit: it could land after its row was
+   * collected, and then nothing would name the object any more.
+   */
+  async function upload(
+    objects: Map<Types.ObjectId, { object: ArtifactObject; content: ArtifactContent }>,
+    leaseUntil: Date,
+    uploads: number,
+  ): Promise<void> {
+    if (objects.size === 0) {
+      return;
+    }
+    const queue = [...objects.values()];
+    const lastStart = leaseUntil.getTime() - BLOB_LEASE_MS + WRITER_LIMIT_MS;
+    const work = async (): Promise<void> => {
+      for (let item = queue.shift(); item; item = queue.shift()) {
+        if (Date.now() > lastStart) {
+          throw new Error('[exhibit] Publish took too long to complete safely');
+        }
+        await item.object.write(item.content);
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.max(1, uploads) }, work));
+    } finally {
+      queue.length = 0;
+    }
+    const ArtifactBlob: Model<IArtifactBlob> = mongoose.models.ArtifactBlob;
+    const ready = await ArtifactBlob.updateMany(
+      { _id: { $in: [...objects.keys()] }, state: 'pending' },
+      { $set: { state: 'ready' } },
+    );
+    if (ready.matchedCount !== objects.size) {
+      throw new Error('[exhibit] Uploaded content was collected before it could be used');
+    }
+  }
+
   /** Reuses content this artifact already stores, inserts the rest, and leases all of it. */
   async function storeFiles(
     artifact: LeanArtifact,
     files: AddedFile[],
     leaseUntil: Date,
+    uploads: number,
+    reserve?: ReserveArtifactObject,
   ): Promise<IArtifactFile[]> {
     if (files.length === 0) {
       return [];
@@ -119,12 +200,28 @@ export function createExhibitPublishMethods(
       }
     }
     if (contents.size > 0) {
-      const rows = Array.from(contents.values(), ({ sha256, size, content }) => {
-        const _id = new mongoose.Types.ObjectId();
-        blobIds.set(sha256, _id);
-        return { _id, artifactId, sha256, size, content, state: 'ready', checkAt: leaseUntil };
-      });
+      const objects = new Map<
+        Types.ObjectId,
+        { object: ArtifactObject; content: ArtifactContent }
+      >();
+      const rows = await Promise.all(
+        Array.from(contents.values(), async ({ sha256, size, content }) => {
+          const _id = new mongoose.Types.ObjectId();
+          blobIds.set(sha256, _id);
+          const row = { _id, artifactId, sha256, size, checkAt: leaseUntil };
+          if (typeof content === 'string' && (!reserve || size <= INLINE_CONTENT_MAX_BYTES)) {
+            return { ...row, content, state: 'ready' };
+          }
+          if (!reserve) {
+            throw new Error('[exhibit] Binary content needs file storage');
+          }
+          const object = await reserve(`exhibit-${_id.toString()}`);
+          objects.set(_id, { object, content });
+          return { ...row, storage: object.storage, state: 'pending' };
+        }),
+      );
       await ArtifactBlob.insertMany(rows);
+      await upload(objects, leaseUntil, uploads);
     }
     return files.map(({ path, size, sha256 }) => {
       const blobId = blobIds.get(sha256);
@@ -187,7 +284,8 @@ export function createExhibitPublishMethods(
   /**
    * Removes rows below `number` that never became live, then unlabelled versions older
    * than the newest `keep`. `currentVersion` only increases, so an unpublished row below
-   * a number that has been live belongs to a writer that can no longer win.
+   * a number that has been live belongs to a writer that can no longer win. The version that
+   * a public link names is kept as if it had a label.
    *
    * Passes of consecutive publishes can overlap. Each only deletes versions that have
    * `keep` newer ones, so no order of events removes more than the latest pass would.
@@ -207,10 +305,12 @@ export function createExhibitPublishMethods(
       await dropVersions(dead);
     }
     if (newestExcess) {
+      await releaseLinked(mongoose, artifactId);
       await dropVersions({
         artifactId,
         published: true,
         label: { $exists: false },
+        linkedAt: { $exists: false },
         number: { $lte: newestExcess.number },
       });
     }
@@ -244,7 +344,10 @@ export function createExhibitPublishMethods(
   }
 
   /** Makes `number` the live version if the writer's base is still live; `null` if it is not. */
-  async function movePointer(draft: Draft, number: number): Promise<LeanArtifact | null> {
+  async function movePointer(
+    draft: Pick<Draft, 'artifact' | 'title'>,
+    number: number,
+  ): Promise<LeanArtifact | null> {
     const Artifact: Model<IArtifact> = mongoose.models.Artifact;
     const { artifact, title } = draft;
     try {
@@ -265,11 +368,96 @@ export function createExhibitPublishMethods(
     }
   }
 
+  async function findCall(artifactId: string, key: string): Promise<LeanArtifactVersion | null> {
+    const ArtifactVersion: Model<IArtifactVersion> = mongoose.models.ArtifactVersion;
+    return ArtifactVersion.findOne({ artifactId, 'call.key': key }).lean<LeanArtifactVersion>();
+  }
+
+  /** Only for a version that has been live: it needs the flag before the next one replaces it. */
+  async function flagPublished(artifactId: string, number: number): Promise<void> {
+    if (number === 0) {
+      return;
+    }
+    const ArtifactVersion: Model<IArtifactVersion> = mongoose.models.ArtifactVersion;
+    await ArtifactVersion.updateOne(
+      { artifactId, number, published: false },
+      { $set: { published: true } },
+    );
+  }
+
+  const isDuplicate = (error: unknown): boolean =>
+    error instanceof mongoose.mongo.MongoServerError && error.code === 11000;
+
+  /**
+   * Makes a stored version live. The same call can be doing so on another server, with the same
+   * row. Then the pointer is already there, and deleting the row would remove the live version.
+   */
+  async function goLive(
+    draft: Pick<Draft, 'artifact' | 'title'>,
+    version: LeanArtifactVersion,
+    limits: ArtifactLimits,
+  ): Promise<ArtifactResult<ArtifactPublication>> {
+    const { artifactId } = draft.artifact;
+    const { number } = version;
+    const moved = await movePointer(draft, number);
+    if (!moved) {
+      const twin = version.call && (await resolveMove(draft.artifact, number));
+      if (twin) {
+        return { ok: true, value: { artifact: twin, version, replayed: true } };
+      }
+      await dropVersions({ artifactId, number, published: false });
+      return conflict(artifactId);
+    }
+    try {
+      await tidy(artifactId, number, limits.versions);
+    } catch (error) {
+      logger.error('[exhibit] Version cleanup failed after publish', getSafeErrorFields(error));
+    }
+    /** Not read back: a later publish may already have pruned this version. */
+    return { ok: true, value: { artifact: moved, version } };
+  }
+
+  /**
+   * Answers a repeated call from the row of the first one, and finishes it if it never became
+   * live. Its content is stored, as that happens before the row is written. Finishing is only
+   * right on the version the row was made from: on a later one it would undo that one's changes.
+   */
+  async function replay(
+    draft: Pick<Draft, 'artifact' | 'title'>,
+    version: LeanArtifactVersion,
+    limits: ArtifactLimits,
+  ): Promise<ArtifactResult<ArtifactPublication>> {
+    const { artifact } = draft;
+    if (!isVersionPublished(version, artifact) && version.call?.base === artifact.currentVersion) {
+      await flagPublished(artifact.artifactId, artifact.currentVersion);
+      return goLive(draft, version, limits);
+    }
+    /** The two rows were read at different times, so a miss is checked once more. */
+    const current = isVersionPublished(version, artifact)
+      ? artifact
+      : await resolveMove(artifact, version.number);
+    return current
+      ? { ok: true, value: { artifact: current, version, replayed: true } }
+      : conflict(artifact.artifactId);
+  }
+
+  /** The answer of the same call on another server that finished after this one had looked. */
+  async function findReplay(
+    artifactId: string,
+    key: string,
+  ): Promise<ArtifactResult<ArtifactPublication> | null> {
+    const version = await findCall(artifactId, key);
+    const artifact = version && (await reads.getArtifact(artifactId));
+    return artifact && isVersionPublished(version, artifact)
+      ? { ok: true, value: { artifact, version, replayed: true } }
+      : null;
+  }
+
   async function commit(
     draft: Draft,
     limits: ArtifactLimits,
-  ): Promise<ArtifactResult<ArtifactSnapshot>> {
-    const { artifact, manifest, user, label } = draft;
+  ): Promise<ArtifactResult<ArtifactPublication>> {
+    const { artifact, manifest, user, label, callKey, origin } = draft;
     const { artifactId, currentVersion: base } = artifact;
     const number = await reserveNumber(artifact);
     if (number === null) {
@@ -281,62 +469,92 @@ export function createExhibitPublishMethods(
     if (!(await leaseRestored(draft, leaseUntil))) {
       return { ok: false, error: { code: 'version_not_found' } };
     }
-    const stored = await storeFiles(artifact, manifest.added, leaseUntil);
+    const stored = await storeFiles(
+      artifact,
+      manifest.added,
+      leaseUntil,
+      limits.uploads,
+      draft.reserve,
+    );
     if (Date.now() - startedAt > WRITER_LIMIT_MS) {
       throw new Error('[exhibit] Publish took too long to complete safely');
     }
 
     const ArtifactVersion: Model<IArtifactVersion> = mongoose.models.ArtifactVersion;
     const files = [...manifest.kept, ...stored].sort((a, b) => (a.path < b.path ? -1 : 1));
-    /** The reservation proved the base was live, so recording that is right even if this writer loses. */
-    const [version] = await Promise.all([
-      ArtifactVersion.create({
-        artifactId,
-        number,
-        files,
-        entry: manifest.entry,
-        fileCount: files.length,
-        totalSize: manifest.totalSize,
-        published: false,
-        createdBy: { user },
-        ...(label !== undefined && { label }),
-      }),
-      base > 0 &&
-        ArtifactVersion.updateOne(
-          { artifactId, number: base, published: false },
-          { $set: { published: true } },
-        ),
-    ]);
-
-    const moved = await movePointer(draft, number);
-    if (!moved) {
-      await dropVersions({ artifactId, number, published: false });
-      return conflict(artifactId);
-    }
-
     try {
-      await tidy(artifactId, number, limits.versions);
+      /** The reservation proved the base was live, so recording that is right even if this writer loses. */
+      const [version] = await Promise.all([
+        ArtifactVersion.create({
+          artifactId,
+          number,
+          files,
+          entry: manifest.entry,
+          fileCount: files.length,
+          totalSize: manifest.totalSize,
+          published: false,
+          createdBy: { user },
+          ...(label !== undefined && { label }),
+          ...(callKey !== undefined && { call: { key: callKey, base } }),
+          ...(origin && { origin }),
+        }),
+        flagPublished(artifactId, base),
+      ]);
+      return await goLive(draft, version.toObject(), limits);
     } catch (error) {
-      logger.error('[exhibit] Version cleanup failed after publish', getSafeErrorFields(error));
+      const first =
+        callKey !== undefined && isDuplicate(error) && (await findCall(artifactId, callKey));
+      if (!first) {
+        throw error;
+      }
+      return replay(draft, first, limits);
     }
-    /** Not read back: a later publish may already have pruned this version. */
-    return { ok: true, value: { artifact: moved, version: version.toObject() } };
   }
 
-  async function tombstoneArtifact(artifactId: string): Promise<LeanArtifact | null> {
+  async function hideArtifact(filter: QueryFilter<IArtifact>): Promise<LeanArtifact | null> {
     const Artifact: Model<IArtifact> = mongoose.models.Artifact;
-    return Artifact.findOneAndUpdate(
-      { artifactId, deletingAt: { $exists: false } },
-      { $set: { deletingAt: new Date(), title: '' }, $unset: { description: 1 } },
-      { returnDocument: 'after' },
+    return Artifact.findOneAndUpdate({ ...filter, deletingAt: { $exists: false } }, asTombstone(), {
+      returnDocument: 'after',
+    }).lean<LeanArtifact>();
+  }
+
+  const tombstoneArtifact = (artifactId: string): Promise<LeanArtifact | null> =>
+    hideArtifact({ artifactId });
+
+  async function hasCreatedArtifact(author: string, callKey: string): Promise<boolean> {
+    const Artifact: Model<IArtifact> = mongoose.models.Artifact;
+    const created = await Artifact.exists({
+      artifactId: idOfCall(callKey),
+      author,
+      deletingAt: { $exists: false },
+    });
+    return created !== null;
+  }
+
+  /**
+   * The row an earlier attempt left. While the sweep has not looked at it, that look is put off,
+   * so that this attempt has the time to record the owner. A look that is done is not repeated:
+   * the owner was known then, and whatever happened to the grants since was somebody's wish.
+   */
+  async function resume(
+    filter: QueryFilter<IArtifact>,
+    checkAt: Date,
+  ): Promise<LeanArtifact | null> {
+    const Artifact: Model<IArtifact> = mongoose.models.Artifact;
+    const pending = await Artifact.findOneAndUpdate(
+      { ...filter, checkAt: { $exists: true } },
+      { $set: { checkAt } },
+      { returnDocument: 'after', timestamps: false },
     ).lean<LeanArtifact>();
+    return pending ?? Artifact.findOne(filter).lean<LeanArtifact>();
   }
 
   async function createArtifact(
     input: CreateArtifactInput,
     limits: ArtifactLimits,
-  ): Promise<ArtifactResult<ArtifactSnapshot>> {
-    const { author, kind, files, entry } = input;
+    reserve?: ReserveArtifactObject,
+  ): Promise<ArtifactResult<ArtifactPublication>> {
+    const { author, kind, files, entry, callKey } = input;
     const title = parseTitle(input.title);
     if (!title.ok) {
       return title;
@@ -345,38 +563,101 @@ export function createExhibitPublishMethods(
     if (!description.ok) {
       return description;
     }
-    const manifest = buildManifest({ kind, files, entry, limits });
+    const origin = parseOrigin(input.origin);
+    if (!origin.ok) {
+      return origin;
+    }
+    const manifest = buildManifest({ kind, files, entry, limits: withStorage(limits, reserve) });
     if (!manifest.ok) {
       return manifest;
     }
 
     const Artifact: Model<IArtifact> = mongoose.models.Artifact;
-    const artifactId = `artifact_${nanoid()}`;
-    const created = await Artifact.create({
+    const artifactId = callKey === undefined ? `artifact_${nanoid()}` : idOfCall(callKey);
+    const fields = {
       artifactId,
       author,
       kind,
       title: title.value,
       ...(description.value && { description: description.value }),
-    });
-    try {
-      return await commit(
-        { artifact: created.toObject(), manifest: manifest.value, user: author },
+      checkAt: new Date(Date.now() + PURGE_DELAY_MS),
+    };
+    const write = (artifact: LeanArtifact) =>
+      commit(
+        {
+          artifact,
+          manifest: manifest.value,
+          user: author,
+          reserve,
+          callKey,
+          origin: origin.value,
+        },
         limits,
       );
-    } catch (error) {
-      await tombstoneArtifact(artifactId).catch((cleanupError) =>
-        logger.error('[exhibit] Failed create left a row', getSafeErrorFields(cleanupError)),
-      );
-      throw error;
+
+    if (callKey === undefined) {
+      const created = await Artifact.create(fields);
+      try {
+        return await write(created.toObject());
+      } catch (error) {
+        await tombstoneArtifact(artifactId).catch((cleanupError) =>
+          logger.error('[exhibit] Failed create left a row', getSafeErrorFields(cleanupError)),
+        );
+        throw error;
+      }
     }
+
+    let artifact: LeanArtifact | null;
+    let version: LeanArtifactVersion | null = null;
+    try {
+      artifact = (await Artifact.create(fields)).toObject();
+    } catch (error) {
+      if (!isDuplicate(error)) {
+        throw error;
+      }
+      [artifact, version] = await Promise.all([
+        resume({ artifactId, author, deletingAt: { $exists: false } }, fields.checkAt),
+        findCall(artifactId, callKey),
+      ]);
+    }
+    if (!artifact) {
+      return { ok: false, error: { code: 'not_found' } };
+    }
+    let result: ArtifactResult<ArtifactPublication>;
+    try {
+      if (version) {
+        result = await replay({ artifact }, version, limits);
+      } else {
+        /** Live without this call's version: that one has been pruned, and later work is live. */
+        result = await (artifact.currentVersion > 0 ? conflict(artifactId) : write(artifact));
+      }
+    } catch (error) {
+      /** Not once something is live: that is the work of the same call on another server. */
+      const hidden = await hideArtifact({ artifactId, currentVersion: 0 }).catch((cleanupError) => {
+        logger.error('[exhibit] Failed create left a row', getSafeErrorFields(cleanupError));
+        throw error;
+      });
+      const replayed = hidden ? null : await findReplay(artifactId, callKey);
+      if (!replayed) {
+        throw error;
+      }
+      return replayed;
+    }
+    if (result.ok || result.error.code !== 'version_conflict') {
+      return result;
+    }
+    /** Only this call creates the artifact, so whatever is live came from it. */
+    const replayed = await findReplay(artifactId, callKey);
+    return replayed ?? { ok: true, value: { ...result.error.current, replayed: true } };
   }
 
-  async function publishArtifact(
+  async function publishOnce(
     input: PublishArtifactInput,
     limits: ArtifactLimits,
-  ): Promise<ArtifactResult<ArtifactSnapshot>> {
+    reserve?: ReserveArtifactObject,
+  ): Promise<ArtifactResult<ArtifactPublication>> {
     const { artifactId, baseVersion, from = baseVersion, user, files, remove, entry } = input;
+    const { callKey } = input;
     const title = input.title === undefined ? undefined : parseTitle(input.title);
     if (title && !title.ok) {
       return title;
@@ -385,15 +666,23 @@ export function createExhibitPublishMethods(
     if (label && !label.ok) {
       return label;
     }
+    const origin = parseOrigin(input.origin);
+    if (!origin.ok) {
+      return origin;
+    }
 
     const ArtifactVersion: Model<IArtifactVersion> = mongoose.models.ArtifactVersion;
-    const [artifact, source, labelled] = await Promise.all([
+    const [artifact, source, labelled, first] = await Promise.all([
       reads.getArtifact(artifactId),
       ArtifactVersion.findOne({ artifactId, number: from }).lean<LeanArtifactVersion>(),
       label ? countLabelled(mongoose, { artifactId, currentVersion: baseVersion }) : 0,
+      callKey === undefined ? null : findCall(artifactId, callKey),
     ]);
     if (!artifact) {
       return { ok: false, error: { code: 'not_found' } };
+    }
+    if (first) {
+      return replay({ artifact, title: title?.value }, first, limits);
     }
     if (artifact.currentVersion !== baseVersion) {
       return conflict(artifactId);
@@ -404,22 +693,44 @@ export function createExhibitPublishMethods(
     if (label && labelled >= limits.labelled) {
       return { ok: false, error: { code: 'too_many_labels' } };
     }
-    const manifest = buildManifest({ kind: artifact.kind, source, files, remove, entry, limits });
+    const manifest = buildManifest({
+      kind: artifact.kind,
+      source,
+      files,
+      remove,
+      entry,
+      limits: withStorage(limits, reserve),
+    });
     if (!manifest.ok) {
       return manifest;
     }
     return commit(
       {
         user,
+        reserve,
         artifact,
         manifest: manifest.value,
         label: label?.value,
         title: title?.value,
         restoredFrom: from === baseVersion ? undefined : from,
+        callKey,
+        origin: origin.value,
       },
       limits,
     );
   }
 
-  return { createArtifact, publishArtifact, tombstoneArtifact };
+  async function publishArtifact(
+    input: PublishArtifactInput,
+    limits: ArtifactLimits,
+    reserve?: ReserveArtifactObject,
+  ): Promise<ArtifactResult<ArtifactPublication>> {
+    const result = await publishOnce(input, limits, reserve);
+    if (result.ok || input.callKey === undefined || result.error.code !== 'version_conflict') {
+      return result;
+    }
+    return (await findReplay(input.artifactId, input.callKey)) ?? result;
+  }
+
+  return { createArtifact, publishArtifact, tombstoneArtifact, hasCreatedArtifact };
 }

@@ -51,6 +51,7 @@ export { default as Composer } from './Composer';
 export { SendActions } from './SendActions';
 export type { SendAction } from './SendActions';
 export type {
+  ComposerFieldAttributes,
   ComposerProps,
   ComposerPropsWithStop,
   ComposerStopProps,
