@@ -53,7 +53,6 @@ import {
   retainFileDeletion,
   failedFileIdsFrom,
   logger,
-  setDocumentTitle,
 } from '~/utils';
 import { useDeleteFilesMutation, useGetEndpointsQuery, useGetStartupConfig } from '~/data-provider';
 import { guardPlaygroundNavigation } from '~/components/Chat/Playground/state';
@@ -150,7 +149,7 @@ const useNewConvo = (index = 0, { routed = true }: { routed?: boolean } = {}) =>
         keepAddedConvos?: boolean,
         disableFocus?: boolean,
         _disableParams?: boolean,
-        replaceNavigation = false,
+        replaceNavigation?: boolean,
       ) => {
         const { endpoint = null } = conversation;
         const readOnly =
@@ -306,10 +305,6 @@ const useNewConvo = (index = 0, { routed = true }: { routed?: boolean } = {}) =>
           !modelsData &&
           !replaceNavigation
         ) {
-          const appTitle = localStorage.getItem(LocalStorageKeys.APP_TITLE) ?? '';
-          if (appTitle) {
-            setDocumentTitle(appTitle, true);
-          }
           const path = `/c/${Constants.NEW_CONVO}${getParams(conversation)}`;
           /** Honor disableFocus here too: the transient focus intent survives
            * follow-up navigations (unlike the old location.state), so e.g.
@@ -323,7 +318,7 @@ const useNewConvo = (index = 0, { routed = true }: { routed?: boolean } = {}) =>
 
         const path = `/c/${conversation.conversationId}${getParams(conversation)}`;
         if (!disableFocus) {
-          requestChatFocus();
+          requestChatFocus({ yields: replaceNavigation });
         }
         navigate(path, { replace: true, ...(queueState && { state: queueState }) });
       },

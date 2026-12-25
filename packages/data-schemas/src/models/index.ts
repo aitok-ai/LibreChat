@@ -1,4 +1,12 @@
 import {
+  createArtifactBlobModel,
+  createArtifactConsentModel,
+  createArtifactLinkModel,
+  createArtifactModel,
+  createArtifactReportModel,
+  createArtifactVersionModel,
+} from './exhibit';
+import {
   createInstallModel,
   createListingModel,
   createListingJobModel,
@@ -6,13 +14,6 @@ import {
   createListingReportModel,
   createListingVersionModel,
 } from './listing';
-import {
-  createArtifactBlobModel,
-  createArtifactLinkModel,
-  createArtifactModel,
-  createArtifactReportModel,
-  createArtifactVersionModel,
-} from './exhibit';
 import {
   createChannelReplyModel,
   createChannelFeedbackEventModel,
@@ -28,6 +29,7 @@ import { createOpenIDRefreshFlightModel } from './openidRefreshFlight';
 import { createAgentTriggerUserPurgeModel } from './triggerUserPurge';
 import { createRefreshTokenBridgeModel } from './refreshTokenBridge';
 import { createUsageModel, createUsageCoverageModel } from './usage';
+import { createIntegrationAccountModel } from './integrationAccount';
 import { createAgentTriggerDeliveryModel } from './triggerDelivery';
 import { createAgentEventSubscriptionModel } from './subscription';
 import { createToolApprovalGrantModel } from './toolApprovalGrant';
@@ -142,6 +144,7 @@ export function createModels(mongoose: typeof import('mongoose')): {
   ArtifactBlob: ReturnType<typeof createArtifactBlobModel>;
   ArtifactReport: ReturnType<typeof createArtifactReportModel>;
   ArtifactLink: ReturnType<typeof createArtifactLinkModel>;
+  ArtifactConsent: ReturnType<typeof createArtifactConsentModel>;
   Listing: ReturnType<typeof createListingModel>;
   ListingVersion: ReturnType<typeof createListingVersionModel>;
   ListingBlob: ReturnType<typeof createListingBlobModel>;
@@ -165,6 +168,7 @@ export function createModels(mongoose: typeof import('mongoose')): {
   AgentQueuedTurn: ReturnType<typeof createAgentQueuedTurnModel>;
   AgentQueuedTurnSequence: ReturnType<typeof createAgentQueuedTurnSequenceModel>;
   AgentEventConnection: ReturnType<typeof createAgentEventConnectionModel>;
+  IntegrationAccount: ReturnType<typeof createIntegrationAccountModel>;
   AgentEventSubscription: ReturnType<typeof createAgentEventSubscriptionModel>;
   AgentEventWatch: ReturnType<typeof createAgentEventWatchModel>;
   AgentEventLog: ReturnType<typeof createAgentEventLogModel>;
@@ -228,6 +232,7 @@ export function createModels(mongoose: typeof import('mongoose')): {
     ArtifactBlob: createArtifactBlobModel(mongoose),
     ArtifactReport: createArtifactReportModel(mongoose),
     ArtifactLink: createArtifactLinkModel(mongoose),
+    ArtifactConsent: createArtifactConsentModel(mongoose),
     Listing: createListingModel(mongoose),
     ListingVersion: createListingVersionModel(mongoose),
     ListingBlob: createListingBlobModel(mongoose),
@@ -252,6 +257,7 @@ export function createModels(mongoose: typeof import('mongoose')): {
     AgentQueuedTurn: createAgentQueuedTurnModel(mongoose),
     AgentQueuedTurnSequence: createAgentQueuedTurnSequenceModel(mongoose),
     AgentEventConnection: createAgentEventConnectionModel(mongoose),
+    IntegrationAccount: createIntegrationAccountModel(mongoose),
     AgentEventSubscription: createAgentEventSubscriptionModel(mongoose),
     AgentEventWatch: createAgentEventWatchModel(mongoose),
     AgentEventLog: createAgentEventLogModel(mongoose),

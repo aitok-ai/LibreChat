@@ -1,27 +1,49 @@
 import { isUtf8 } from 'node:buffer';
-import type { TArtifactDetail, TArtifactVersion } from 'librechat-data-provider';
+import type { TArtifactDetail, TArtifactLive, TArtifactVersion } from 'librechat-data-provider';
 import type { ArtifactAudience } from '@librechat/data-schemas';
-import type { ArtifactCaller, ArtifactChange, ArtifactFailed } from '../service';
-import type { CreateArtifactArgs, UpdateArtifactArgs } from './schema';
+import type {
+  ArtifactCaller,
+  ArtifactChange,
+  ArtifactFailed,
+  ArtifactOutcome,
+  OpenArtifact,
+} from '../service';
+import type { CreateArtifactArgs, LiveArgs, UpdateArtifactArgs } from './schema';
 import type { ArtifactToolDeps, ArtifactToolRun } from './run';
 import type { CheckOptions, CheckerResult } from '../checker';
-import type { UncheckedFile } from '../syntax';
+import type { DraftFile, UncheckedFile } from '../syntax';
 import type { ToolError } from './format';
 import type { DraftJob } from '../draft';
-import { countProblems, describeDisplay, describeFiles, formatFailure, listFiles } from './format';
+import {
+  countProblems,
+  describeBuildErrors,
+  describeDisplay,
+  describeFiles,
+  formatFailure,
+  listFiles,
+} from './format';
+import { isLiveOn, listCalls, findUnused, reviewCalls, declareCalls, describeUnused } from './live';
 import { displayWaitOf, limitsOf, settingsOf } from '../service';
+import { refuseCalls } from '../live/explain';
 import { awaitDisplay } from './display';
+import { artifactUrl } from './link';
 import { answer } from './run';
 
 const KB = 1024;
+/** Files whose scripts the rules of a live page can refuse. */
+const PAGE = /\.(?:html?|mjs)$/i;
 
 /** Of each kind of problem. Often one mistake causes all of them. */
 const MAX_PROBLEMS = 5;
+/** More than of problems: each has a line of its own, and all of them keep a change from being saved. */
+const MAX_BUILD_ERRORS = 10;
 
 interface Written {
   change: ArtifactChange;
   audience: ArtifactAudience;
   unchecked?: UncheckedFile[];
+  /** What the call wrote, and how to get the rest. Left out where nothing new was written. */
+  content?: { written: DraftFile[]; read?: OpenArtifact['read'] };
   /** Only for an update. */
   update?: { previous_version: number; changed?: string[]; removed?: string[] };
 }
@@ -33,7 +55,8 @@ function awaitChange(
   { artifact: { artifactId, kind, title }, version: { number }, replayed }: ArtifactChange,
 ): ReturnType<typeof awaitDisplay> | undefined {
   const wait = displayWaitOf(caller);
-  return wait === 0
+  /** Without a client there is nothing to wait for, and the result says that nobody is there. */
+  return wait === 0 && channel
     ? undefined
     : awaitDisplay({
         wait,
@@ -56,11 +79,17 @@ function awaitChange(
 async function formatWritten(
   deps: ArtifactToolDeps,
   run: ArtifactToolRun,
-  { change, audience, unchecked = [], update }: Written,
+  { change, audience, unchecked = [], content, update }: Written,
 ): Promise<string> {
   const { artifact, version, replayed } = change;
-  const found = await awaitChange(deps, run, change);
+  /** An artifact keeps its calls while live data is off. Nobody is told of them then. */
+  const live = isLiveOn(run.caller.config) ? version.live : undefined;
+  const [found, unused] = await Promise.all([
+    awaitChange(deps, run, change),
+    live && content ? findUnused(version, content.written, content.read, deps.logger) : [],
+  ]);
   const problems = countProblems(found);
+  const url = artifactUrl(deps.appUrl, artifact.artifactId, version.number);
   return JSON.stringify({
     artifact_id: artifact.artifactId,
     version: version.number,
@@ -68,12 +97,16 @@ async function formatWritten(
     title: artifact.title,
     /** Near the start, which is what the chat gets of a long result. It marks the card. */
     ...(problems !== undefined && { problems }),
+    /** On the card as well, so that the person sees what they publish. */
+    ...(live && { live: listCalls(live) }),
+    ...(url && { url }),
     entry: version.entry,
     ...listFiles(describeFiles(version)),
     ...update,
     shared_with: audience,
     ...(replayed && { replayed }),
     ...(unchecked.length > 0 && { unchecked }),
+    ...(unused.length > 0 && { unused_calls: describeUnused(unused) }),
     render: describeDisplay(found, version.number, MAX_PROBLEMS),
   });
 }
@@ -88,17 +121,22 @@ function measure(caller: ArtifactCaller, texts: readonly string[]): ToolError | 
 /**
  * Checks what the call would write. The check helps the model and protects nobody: a page is kept
  * apart by the frame that shows it. So whole files are saved also when there is no verdict, and
- * marked. Edits are applied by the same process, so without it there is nothing to save.
+ * marked. Edits are applied by the same process, so without it there is nothing to save. The same
+ * holds for old pages of a version that gets calls. What is built is checked by that, so only edits
+ * need the process then.
  */
 async function check(
   checker: ArtifactToolDeps['checker'],
   job: DraftJob,
   options: CheckOptions,
 ): Promise<CheckerResult> {
+  if (job.isBuilt && job.edits.length === 0) {
+    return { ok: true, files: job.files, unchecked: [] };
+  }
   const draft = await checker.run(job, options);
   const hasNoVerdict =
     !draft.ok && (draft.error.code === 'busy' || draft.error.code === 'check_failed');
-  return hasNoVerdict && job.edits.length === 0
+  return hasNoVerdict && !options.loadSources
     ? {
         ok: true,
         files: job.files,
@@ -148,26 +186,89 @@ function describeConflict(
   };
 }
 
+/** Undefined when the call says nothing about live data. Null takes all calls away. */
+async function readLive(
+  { live: author, signal }: ArtifactToolRun,
+  given: LiveArgs | undefined,
+  version: { kept?: TArtifactLive; artifactId?: string } = {},
+): Promise<ArtifactOutcome<TArtifactLive | null | undefined>> {
+  if (given === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (given.length === 0) {
+    return { ok: true, value: null };
+  }
+  return author
+    ? declareCalls(author, given, version, signal)
+    : { ok: false, error: { code: 'live_disabled' } };
+}
+
+/** Answers for a new artifact, which nobody but its owner can see yet. */
+async function formatCreated(
+  deps: ArtifactToolDeps,
+  run: ArtifactToolRun,
+  change: ArtifactChange,
+  { unchecked, content }: Pick<Written, 'unchecked' | 'content'> = {},
+): Promise<string> {
+  /** Only an artifact from an earlier attempt can have been shared by now. */
+  const opened =
+    change.replayed && (await deps.service.open(run.caller, change.artifact.artifactId, 'content'));
+  const audience = opened && opened.ok ? opened.value.audience : 'owner';
+  return formatWritten(deps, run, { change, audience, unchecked, content });
+}
+
 /** The service names a path twice the same way as two spellings of one path. */
-const describe = ({ code, path }: ArtifactFailed['error']): ToolError => ({
+const describe = ({ code, path, errors }: ArtifactFailed['error']): ToolError => ({
   code: code === 'duplicate_path' ? 'path_conflict' : code,
   ...(path !== undefined && { path }),
+  ...(errors && describeBuildErrors(errors, MAX_BUILD_ERRORS)),
 });
+
+const NO_LIVE_COPY =
+  'Nothing was copied. The page reads live data, and you can only copy it if you have the tools for that yourself. The person can copy it with the button in the artifact panel.';
 
 const FORBIDDEN: ToolError = {
   code: 'forbidden',
   message:
-    'The person can view this artifact but not change it. Offer to create a copy with create_artifact.',
+    'The person can view this artifact but not change it. Offer to make them a copy with create_artifact and copy_of.',
 };
 
 export const createArtifact = (
   deps: ArtifactToolDeps,
   run: ArtifactToolRun,
-  { title, kind, description, entry, files }: CreateArtifactArgs,
+  { title, kind, description, entry, files, copy_of: source, live: given }: CreateArtifactArgs,
 ): Promise<string> => {
   const { service, checker, logger } = deps;
-  const { caller, call, signal } = run;
+  const { caller, signal } = run;
+  const call = { ...run.call, signal };
   return answer({ logger, signal }, true, async () => {
+    if (source && given) {
+      const message =
+        'A copy has the calls of its source. Copy it first, then change live with update_artifact.';
+      return formatFailure({ code: 'invalid_request', message });
+    }
+    if (source && !files) {
+      const { artifact_id: id, version } = source;
+      /** The calls of a copy are the agent's as much as any other that it declares. */
+      const admit = async (live: TArtifactLive): Promise<ArtifactOutcome<TArtifactLive>> =>
+        run.live ? reviewCalls(run.live, live, {}, signal) : refuseCalls([]);
+      const copied = await service.copy(caller, id, { version, title }, call, admit);
+      if (copied.ok) {
+        return formatCreated(deps, run, copied.value);
+      }
+      const error = describe(copied.error);
+      return formatFailure(
+        error.code === 'invalid_live' ? { ...error, message: NO_LIVE_COPY } : error,
+      );
+    }
+    if (source || !files) {
+      return formatFailure({
+        code: 'invalid_request',
+        message: source
+          ? 'Pass either files or copy_of, not both.'
+          : 'Pass files, or copy_of to copy an artifact.',
+      });
+    }
     const refusal =
       findRepeated(files.map(({ path }) => path)) ??
       measure(
@@ -179,21 +280,30 @@ export const createArtifact = (
     }
     const { fileSize } = limitsOf(caller);
     const startMs = settingsOf(caller).tools.checkStartMs;
-    const job = { files, edits: [], sources: new Map(), fileSize };
+    const declared = await readLive(run, given);
+    if (!declared.ok) {
+      return formatFailure(describe(declared.error));
+    }
+    const live = declared.value ?? undefined;
+    const job = {
+      files,
+      fileSize,
+      edits: [],
+      sources: new Map(),
+      isBuilt: kind === 'react',
+      isLive: live !== undefined,
+    };
     const draft = await check(checker, job, { startMs, signal });
     if (!draft.ok) {
       return formatFailure(draft.error);
     }
-    const created = await service.create(caller, { title, kind, description, entry, files }, call);
+    const input = { title, kind, description, entry, files, live };
+    const created = await service.create(caller, input, call);
     if (!created.ok) {
       return formatFailure(describe(created.error));
     }
-    const { value: change } = created;
-    /** Only an artifact from an earlier attempt can have been shared by now. */
-    const opened =
-      change.replayed && (await service.open(caller, change.artifact.artifactId, 'content'));
-    const audience = opened && opened.ok ? opened.value.audience : 'owner';
-    return formatWritten(deps, run, { change, audience, unchecked: draft.unchecked });
+    const { unchecked } = draft;
+    return formatCreated(deps, run, created.value, { unchecked, content: { written: files } });
   });
 };
 
@@ -212,7 +322,8 @@ export const updateArtifact = (
     const { artifact_id: id, base_version: baseVersion, title, entry, reason } = args;
     const { edits = [], files = [], remove = [] } = args;
     const edited = [...new Set(edits.map(({ path }) => path))];
-    if (edits.length + files.length + remove.length === 0 && !title && !entry) {
+    const hasFiles = edits.length + files.length + remove.length > 0;
+    if (!hasFiles && !title && !entry && !args.live) {
       return formatFailure({ code: 'no_changes' });
     }
     const refusal =
@@ -235,24 +346,24 @@ export const updateArtifact = (
       return formatFailure(error.code === 'forbidden' ? FORBIDDEN : describe(error));
     }
     const { artifact, version: base, audience, read } = opened.value;
-    const live = artifact.currentVersion;
-    known.liveVersion = live;
+    const current = artifact.currentVersion;
+    known.liveVersion = current;
 
     const refuse = (error: ArtifactFailed['error']): string => {
-      const { current } = error;
-      if (error.code !== 'version_conflict' || !current) {
-        return formatFailure(describe(error), live);
+      const { current: newer } = error;
+      if (error.code !== 'version_conflict' || !newer) {
+        return formatFailure(describe(error), current);
       }
-      const versions = { base, live: current.version };
-      const conflict = describeConflict(current.artifact, baseVersion, versions);
-      return formatFailure(conflict, current.artifact.currentVersion);
+      const versions = { base, live: newer.version };
+      const conflict = describeConflict(newer.artifact, baseVersion, versions);
+      return formatFailure(conflict, newer.artifact.currentVersion);
     };
 
-    if (baseVersion > live) {
-      return formatFailure({ code: 'version_not_found' }, live);
+    if (baseVersion > current) {
+      return formatFailure({ code: 'version_not_found' }, current);
     }
-    const call = { key, origin: { ...origin, ...(reason && { reason }) } };
-    if (baseVersion < live || !base) {
+    const call = { key, signal, origin: { ...origin, ...(reason && { reason }) } };
+    if (baseVersion < current || !base) {
       /**
        * Writes nothing, because an old version never becomes live again. It finds what this same
        * call published before, or the conflict.
@@ -266,9 +377,6 @@ export const updateArtifact = (
           })
         : refuse(repeated.error);
     }
-    if (artifact.kind === 'react') {
-      return formatFailure({ code: 'kind_unsupported' }, live);
-    }
     if (audience !== (args.shared_with ?? 'owner')) {
       const isMissing = args.shared_with === undefined;
       return formatFailure(
@@ -279,18 +387,38 @@ export const updateArtifact = (
             message: `This artifact is shared with ${audience}. Repeat the call with shared_with: "${audience}" if the change is meant for them.`,
           }),
         },
-        live,
+        current,
       );
     }
+    const declared = await readLive(run, args.live, { kept: base.live, artifactId: id });
+    if (!declared.ok) {
+      return formatFailure(describe(declared.error), current);
+    }
+    const live = declared.value;
+    const isLive = live === undefined ? base.live !== undefined : live !== null;
+    const replaced = new Set([...edited, ...files.map(({ path }) => path), ...remove]);
+    /** Pages that were saved before the artifact had calls, under looser rules. */
+    const pages =
+      isLive && !base.live
+        ? base.files
+            .map(({ path }) => path)
+            .filter((path) => PAGE.test(path) && !replaced.has(path))
+        : [];
 
     const { fileSize } = limitsOf(caller);
     const startMs = settingsOf(caller).tools.checkStartMs;
     const loadSources = async (loadSignal: AbortSignal) => {
       const sources = new Map<string, string>();
       const binary = new Set<string>();
-      for (const [path, content] of await read(edited, loadSignal)) {
+      for (const [path, content] of await read([...edited, ...pages], loadSignal)) {
         if (isUtf8(content)) {
           sources.set(path, content.toString('utf8'));
+        } else if (pages.includes(path)) {
+          /**
+           * Only looked through for scripts, whose tags are the same in encodings that extend
+           * ASCII. Those of a page in UTF-16 are not found. The browser runs none of them either way.
+           */
+          sources.set(path, content.toString('latin1'));
         } else {
           binary.add(path);
         }
@@ -299,16 +427,23 @@ export const updateArtifact = (
     };
     const draft = await check(
       checker,
-      { files, edits, sources: new Map(), fileSize },
-      { startMs, signal, ...(edited.length && { loadSources }) },
+      {
+        files,
+        edits,
+        fileSize,
+        sources: new Map(),
+        isBuilt: artifact.kind === 'react',
+        isLive,
+      },
+      { startMs, signal, ...(edited.length + pages.length > 0 && { loadSources }) },
     );
     if (!draft.ok) {
-      return formatFailure(draft.error, live);
+      return formatFailure(draft.error, current);
     }
     const published = await service.publish(
       caller,
       id,
-      { baseVersion, files: draft.files, remove, entry, title },
+      { baseVersion, files: draft.files, remove, entry, title, live },
       call,
     );
     if (!published.ok) {
@@ -318,6 +453,7 @@ export const updateArtifact = (
       change: published.value,
       audience,
       unchecked: draft.unchecked,
+      content: { written: draft.files, read },
       update: {
         previous_version: baseVersion,
         changed: draft.files.map(({ path }) => path),

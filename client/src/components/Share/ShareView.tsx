@@ -1,13 +1,20 @@
 import { memo, useState, useCallback, useContext, useEffect } from 'react';
 import Cookies from 'js-cookie';
-import { buildTree } from 'librechat-data-provider';
 import { useSetAtom, useAtom, useStore } from 'jotai';
 import { useRecoilState, useRecoilValue } from 'recoil';
-import { useParams, useNavigate } from 'react-router-dom';
 import { activeSubagentPanel } from '@librechat/chat/react';
+import { Link, useParams, useNavigate } from 'react-router-dom';
+import { buildTree, resolveAppUrl } from 'librechat-data-provider';
 import { SharedSubagentActivityDialog } from '@librechat/chat/components';
 import { useGetSharedMessages } from 'librechat-data-provider/react-query';
-import { CalendarDays, ExternalLink, RefreshCw, Settings, MessageSquarePlus } from 'lucide-react';
+import {
+  Settings,
+  RefreshCw,
+  ChevronLeft,
+  CalendarDays,
+  ExternalLink,
+  MessageSquarePlus,
+} from 'lucide-react';
 import {
   Spinner,
   Button,
@@ -22,10 +29,17 @@ import {
   TooltipAnchor,
   useToastContext,
 } from '@librechat/client';
+import type { ReactNode } from 'react';
+import type { TranslationKeys } from '~/hooks';
 import {
   CodeHighlightThrottleContext,
   normalizeCodeHighlightThrottleMs,
 } from '~/components/Chat/Messages/Content/Parts/useLazyHighlight';
+import {
+  useProjectChatQuery,
+  useSharedViewConfig,
+  useForkSharedConvoMutation,
+} from '~/data-provider';
 import { DEFAULT_APP_TITLE, getResponseStatus, selectActiveBranchTail } from '~/utils';
 import { siblingIdxFamily, siblingKey } from '~/components/Chat/Messages/Thread/state';
 import AnalyticsConsentToggle from '../Nav/SettingsTabs/Data/AnalyticsConsent';
@@ -34,9 +48,10 @@ import { useDeploymentThemeOverride } from '~/Providers/DeploymentTheme';
 import { useLocalize, useDocumentTitle, useAuthContext } from '~/hooks';
 import { ThemeSelector, LangSelector } from '~/components/Appearance';
 import { ShareMessagesProvider } from './ShareMessagesProvider';
-import { useForkSharedConvoMutation } from '~/data-provider';
-import { useGetSharedStartupConfig } from '~/data-provider';
+import ArtifactReader from '~/components/Exhibit/shared/Reader';
+import { formatSharedBy } from '~/components/Projects/format';
 import { ShareArtifactsContainer } from './ShareArtifacts';
+import { projectPath } from '~/components/Projects/links';
 import AnalyticsConsent from '../System/AnalyticsConsent';
 import { hasAnalyticsGtmId } from '~/store/analytics';
 import AppChatSurface from '../Chat/Surface';
@@ -48,13 +63,15 @@ import store from '~/store';
 /** Root sibling-index key used by the shared MessagesView/MultiMessage tree. */
 const SHARED_CONVO_KEY = 'shared-conversation';
 
+/** A shared chat, read only: opened by its link, or by a member of the project it is shared with. */
 function SharedView() {
   const localize = useLocalize();
   const navigate = useNavigate();
   const { showToast } = useToastContext();
   const { isAuthReady } = useAuthContext();
   const { theme, setTheme } = useContext(ThemeContext);
-  const { shareId } = useParams();
+  const { shareId: linkId, projectId, chatId } = useParams();
+  const shareId = projectId ? chatId : linkId;
   const run = useSetAtom(runPlaygroundAction);
   const jotaiStore = useStore();
   const [subagentSelection, setSubagentSelection] = useAtom(activeSubagentPanel);
@@ -62,13 +79,15 @@ function SharedView() {
     data: config,
     isError: configFailed,
     isInitialLoading: configLoading,
-  } = useGetSharedStartupConfig(shareId, {
-    enabled: isAuthReady,
-  });
+  } = useSharedViewConfig({ shareId, projectId }, isAuthReady);
   useDeploymentThemeOverride(config != null || configFailed, config?.interface?.theme);
-  const { data, isLoading, isFetching, refetch } = useGetSharedMessages(shareId ?? '', {
-    enabled: isAuthReady,
-  });
+  const link = useGetSharedMessages(shareId ?? '', { enabled: isAuthReady && !projectId });
+  const shared = useProjectChatQuery(projectId, chatId, isAuthReady);
+  const { isLoading, isFetching, refetch } = projectId ? shared : link;
+  /** Ended while it was on screen: nothing of it stays. */
+  const isGone = shared.isError && getResponseStatus(shared.error) === 404;
+  const projectData = isGone ? undefined : shared.data;
+  const data = projectId ? projectData : link.data;
   const dataTree = data && buildTree({ messages: data.messages });
   const messagesTree = dataTree?.length === 0 ? null : (dataTree ?? null);
 
@@ -87,12 +106,21 @@ function SharedView() {
       if (status === 401) {
         return;
       }
+      if (status === 404 && projectId) {
+        void refetch();
+        return;
+      }
       /** A 409 means the owner republished the link between the load and the
        *  request, so the payload this fork was aimed at no longer exists. Pull
        *  the current version in so a retry continues what is on screen. */
       if (status === 409) {
         void refetch();
-        showToast({ message: localize('com_ui_shared_link_updated'), status: 'warning' });
+        showToast({
+          message: localize(
+            projectId ? 'com_ui_project_chat_changed' : 'com_ui_shared_link_updated',
+          ),
+          status: 'warning',
+        });
         return;
       }
       showToast({
@@ -135,11 +163,12 @@ function SharedView() {
     run(() =>
       forkSharedConvo({
         shareId,
+        projectId,
         targetMessageIndex: getActiveTargetIndex(),
         shareRevision: data?.updatedAt,
       }),
     );
-  }, [run, shareId, forkSharedConvo, getActiveTargetIndex, data?.updatedAt]);
+  }, [run, shareId, projectId, forkSharedConvo, getActiveTargetIndex, data?.updatedAt]);
 
   // configure document title
   const chatTitleInTab = useRecoilValue(store.chatTitleInTab);
@@ -155,14 +184,18 @@ function SharedView() {
   useDocumentTitle(docTitle);
 
   // increase view count when shared link is opened
+  const conversationId = projectId ? undefined : link.data?.realConversationId;
   useEffect(() => {
-    if (data?.realConversationId) {
-      fetch(`/api/convos/${data.realConversationId}/viewcount/increment`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
+    if (conversationId) {
+      fetch(
+        resolveAppUrl(`/api/convos/${encodeURIComponent(conversationId)}/viewcount/increment`),
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
         },
-      })
+      )
         .then(async (response) => {
           if (response.ok) {
             const result = await response.json();
@@ -173,7 +206,13 @@ function SharedView() {
           console.error('Error incrementing view count:', error);
         });
     }
-  }, [data?.realConversationId]);
+  }, [conversationId]);
+
+  let unavailable: TranslationKeys = 'com_ui_shared_link_not_found';
+  if (projectId) {
+    unavailable =
+      shared.isError && !isGone ? 'com_ui_project_chat_open_error' : 'com_ui_project_chat_gone';
+  }
 
   const locale =
     langcode ||
@@ -181,9 +220,11 @@ function SharedView() {
       ? navigator.language || navigator.languages?.[0] || 'en-US'
       : 'en-US');
 
+  /** Members read the chat as of its last update. */
+  const date = projectId ? data?.updatedAt : data?.createdAt;
   const formattedDate =
-    data?.createdAt != null
-      ? new Date(data.createdAt).toLocaleDateString(locale, {
+    date != null
+      ? new Date(date).toLocaleDateString(locale, {
           month: 'long',
           day: 'numeric',
           year: 'numeric',
@@ -213,6 +254,21 @@ function SharedView() {
     [setLangcode],
   );
 
+  const back = projectId ? (
+    <Button asChild variant="ghost" size="sm">
+      <Link to={projectPath(projectId)}>
+        <ChevronLeft className="size-4 rtl:-scale-x-100" aria-hidden="true" />
+        {localize('com_ui_project_chat_back')}
+      </Link>
+    </Button>
+  ) : null;
+  let byline: string | undefined;
+  if (projectId && projectData) {
+    byline = projectData.mine
+      ? localize('com_ui_project_chat_by_you')
+      : formatSharedBy(localize, projectData.author);
+  }
+
   let content: JSX.Element;
   if (!isAuthReady || isLoading || configLoading) {
     content = (
@@ -228,7 +284,9 @@ function SharedView() {
     content = (
       <>
         <ShareHeader
-          title={data.title}
+          title={data.title || (projectId ? localize('com_ui_untitled') : data.title)}
+          back={back}
+          byline={byline}
           formattedDate={formattedDate}
           viewCount={viewCount}
           theme={theme}
@@ -236,7 +294,9 @@ function SharedView() {
           onThemeChange={handleThemeChange}
           onLangChange={handleLangChange}
           settingsLabel={localize('com_nav_settings')}
-          continueLabel={localize('com_ui_continue_chat')}
+          continueLabel={localize(
+            projectId ? 'com_ui_project_chat_continue' : 'com_ui_continue_chat',
+          )}
           langfuseSessionLabel={localize('com_ui_langfuse_view_session')}
           langfuseSessionUrl={data.langfuseSessionUrl}
           onContinue={handleContinue}
@@ -254,7 +314,8 @@ function SharedView() {
   } else {
     content = (
       <SharedLinkUnavailable
-        message={localize('com_ui_shared_link_not_found')}
+        message={localize(unavailable)}
+        back={back}
         retryLabel={localize('com_ui_retry')}
         isRetrying={isFetching}
         onRetry={() => void refetch()}
@@ -300,20 +361,32 @@ function SharedView() {
       value={normalizeCodeHighlightThrottleMs(config?.interface?.codeHighlightThrottleMs)}
     >
       <ShareContext.Provider
-        value={{ isSharedConvo: true, shareId, hasConfiguredSender: data?.hasConfiguredSender }}
+        value={{
+          isSharedConvo: true,
+          shareId,
+          projectId,
+          hasConfiguredSender: data?.hasConfiguredSender,
+        }}
       >
         <AppChatSurface>
-          <div className="bg-presentation relative flex h-screen w-full overflow-hidden">
-            <main className="bg-presentation relative flex w-full grow overflow-hidden">
-              {artifactsContainer}
-            </main>
-          </div>
-          <SharedSubagentActivityDialog
-            shareId={shareId}
-            messages={data?.messages}
-            selected={subagentSelection}
-            setSelected={setSubagentSelection}
-          />
+          {/* Around the dialog as well, since what a subagent made can be opened from there. */}
+          <ArtifactReader
+            key={shareId}
+            shareId={shareId ?? ''}
+            app={config?.appTitle || DEFAULT_APP_TITLE}
+          >
+            <div className="bg-presentation relative flex h-screen w-full overflow-hidden">
+              <main className="bg-presentation relative flex w-full grow overflow-hidden">
+                {artifactsContainer}
+              </main>
+            </div>
+            <SharedSubagentActivityDialog
+              shareId={shareId}
+              messages={data?.messages}
+              selected={subagentSelection}
+              setSelected={setSubagentSelection}
+            />
+          </ArtifactReader>
         </AppChatSurface>
       </ShareContext.Provider>
     </CodeHighlightThrottleContext.Provider>
@@ -325,11 +398,13 @@ export function SharedLinkUnavailable({
   retryLabel,
   isRetrying,
   onRetry,
+  back,
 }: {
   message: string;
   retryLabel: string;
   isRetrying: boolean;
   onRetry: () => void;
+  back?: ReactNode;
 }) {
   return (
     <div className="flex h-screen flex-col items-center justify-center gap-4 px-4 text-center">
@@ -342,6 +417,7 @@ export function SharedLinkUnavailable({
         )}
         {retryLabel}
       </Button>
+      {back}
     </div>
   );
 }
@@ -371,6 +447,10 @@ function ShareTitle({ title }: { title?: string }) {
 
 interface ShareHeaderProps {
   title?: string;
+  /** The way back, for a chat that was opened from inside the app. */
+  back?: ReactNode;
+  /** Who shared it, where the reader knows them. */
+  byline?: string;
   formattedDate: string | null;
   viewCount: number;
   theme: string;
@@ -389,6 +469,8 @@ interface ShareHeaderProps {
 
 export function ShareHeader({
   title,
+  back,
+  byline,
   formattedDate,
   viewCount,
   theme,
@@ -420,7 +502,13 @@ export function ShareHeader({
       <div className="border-border-light bg-surface-secondary relative mx-auto flex w-full max-w-7xl flex-col gap-3 rounded-2xl border px-4 py-4 shadow-xl md:gap-4 md:rounded-3xl md:px-6 md:py-5">
         <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
           <div className="min-w-0 flex-1 space-y-1.5 md:space-y-2">
+            {back && <div className="-ms-3">{back}</div>}
             <ShareTitle title={title} />
+            {byline && (
+              <p dir="auto" className="text-text-secondary text-sm wrap-anywhere">
+                {byline}
+              </p>
+            )}
             {formattedDate && (
               <div className="text-text-secondary flex items-center gap-2 text-sm">
                 <CalendarDays className="size-4" aria-hidden="true" />

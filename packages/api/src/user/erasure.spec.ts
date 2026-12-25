@@ -13,6 +13,7 @@ import {
   tenantStorage,
   createSkillDeletionPersistenceAdapter,
   createConnections,
+  createIntegrationAccounts,
   createSubscriptions,
   logger,
 } from '@librechat/data-schemas';
@@ -84,6 +85,14 @@ async function seedUser(userId: mongoose.Types.ObjectId) {
       enabled: true,
     }),
   );
+  await tenantStorage.run({ tenantId: 'tenant-1' }, () =>
+    createIntegrationAccounts(mongoose).upsert({
+      user,
+      provider: 'github',
+      account: { id: `gh-${user}`, login: `user-${user}` },
+      client: 'oauth_app',
+    }),
+  );
   const skillId = new mongoose.Types.ObjectId();
   const mcpServerId = new mongoose.Types.ObjectId();
   const legacyServerId = new mongoose.Types.ObjectId();
@@ -131,6 +140,8 @@ async function seedUser(userId: mongoose.Types.ObjectId) {
     user: userId,
     conversationId: `convo-${user}`,
   });
+  await model('AgentKeyRun').insertOne({ user: userId, runId: `run-${user}` });
+  await model('Config').insertOne({ principalType: PrincipalType.USER, principalId: user });
   await model('RefreshTokenBridge').insertOne({
     userId: user,
     tenantId: 'tenant-1',
@@ -282,6 +293,10 @@ describe('eraseUserData', () => {
     expect(await count('Balance', { user: otherId })).toBe(1);
     expect(await count('AgentApiKey', { userId })).toBe(0);
     expect(await count('AgentApiKey', { userId: otherId })).toBe(1);
+    expect(await count('AgentKeyRun', { user: userId })).toBe(0);
+    expect(await count('AgentKeyRun', { user: otherId })).toBe(1);
+    expect(await count('Config', { principalId: user })).toBe(0);
+    expect(await count('Config', { principalId: otherId.toString() })).toBe(1);
 
     expect(deps.deleteStoredFiles).toHaveBeenCalledTimes(1);
     const storedFiles = (deps.deleteStoredFiles as jest.Mock).mock.calls[0][0];
@@ -316,6 +331,7 @@ describe('eraseUserData', () => {
     expect(await count('AgentQueuedTurnSequence', { user: userId })).toBe(0);
     expect(await count('RefreshTokenBridge', { userId: user })).toBe(0);
     expect(await count('AgentEventSubscription', { user: userId })).toBe(0);
+    expect(await count('IntegrationAccount', { user })).toBe(0);
 
     expect(await count('Skill', { _id: other.skillId })).toBe(1);
     expect(await methods.getArtifactSnapshot(other.artifact)).not.toBeNull();
@@ -330,6 +346,7 @@ describe('eraseUserData', () => {
     expect(await count('AgentQueuedTurnSequence', { user: otherId })).toBe(1);
     expect(await count('RefreshTokenBridge', { userId: otherId.toString() })).toBe(1);
     expect(await count('AgentEventSubscription', { user: otherId })).toBe(1);
+    expect(await count('IntegrationAccount', { user: otherId.toString() })).toBe(1);
   });
 
   it('keeps new file retry anchors and provider credentials after concurrent provisioning', async () => {
@@ -1006,6 +1023,7 @@ describe('removing a shared MCP server with its owner', () => {
           findToken: methods.findToken,
           deleteTokens,
           getServerConfig: async () => undefined,
+          ensureConfigServers: async () => ({}),
           isRegisteredOAuthServer: async () => false,
         },
       });

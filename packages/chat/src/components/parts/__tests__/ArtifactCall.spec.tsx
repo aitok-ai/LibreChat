@@ -3,7 +3,7 @@
  */
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
-import { ContentTypes, lockArtifactResult } from 'librechat-data-provider';
+import { ContentTypes, lockArtifactResult, includeArtifactResult } from 'librechat-data-provider';
 import type { StoredContentPart } from 'librechat-data-provider';
 import type { ExhibitPanel, MessagePartsHost } from '../../../react/host';
 import { createMessagePartsHost } from '../../../__fixtures__/partsHost';
@@ -250,6 +250,22 @@ it('can still be opened when the reply was stopped after it was saved', () => {
   expect(screen.queryByText('Checking the result')).not.toBeInTheDocument();
 });
 
+it('says what its page may read, also when it cannot be opened here', () => {
+  const live = [
+    ['warehouse', 'run_report'],
+    ['crm', 'find'],
+  ];
+  const output = JSON.stringify({ ...JSON.parse(saved()), live, entry: 'index.html' });
+  const text = 'Gets live data with: run_report (warehouse), find (crm)';
+  const isText = (_content: string, element: Element | null) =>
+    element?.tagName === 'P' && element.textContent === text;
+  const { unmount } = draw([call({ output })]);
+  expect(screen.getByText(isText)).toBeInTheDocument();
+  unmount();
+  draw([call({ output })], createMessagePartsHost());
+  expect(screen.getByText(isText)).toBeInTheDocument();
+});
+
 it('says how many problems were found when it was displayed', () => {
   const output = JSON.stringify({ ...JSON.parse(saved()), problems: 2, entry: 'index.html' });
   draw([call({ output })]);
@@ -332,6 +348,37 @@ describe('an artifact that was not shared with the chat', () => {
     draw([failed]);
     expect(screen.getByText(new RegExp(verdict))).toBeInTheDocument();
     expect(getToolMeta(failed)).toMatchObject({ failed: true });
+  });
+});
+
+describe('an artifact that was shared with the chat', () => {
+  const included = (name: string, version: number, id = name) =>
+    call({
+      id,
+      name,
+      args: '{}',
+      output: includeArtifactResult({ ...artifact, version }),
+    });
+
+  it.each([
+    ['create_artifact', 'Created Report'],
+    ['update_artifact', 'Updated Report'],
+  ])('opens at its version, and has nothing to unfold: %s', (name, line) => {
+    draw([included(name, 2)]);
+    expect(screen.getByText(line)).toBeInTheDocument();
+    /** A row without anything to unfold is a button that does nothing. */
+    const buttons = screen.getAllByRole('button').filter((one) => !one.hasAttribute('disabled'));
+    expect(buttons).toEqual(links());
+    fireEvent.click(links()[0]);
+    expect(panel.open).toHaveBeenCalledWith({ ...artifact, version: 2 });
+    expect(panel.offer).not.toHaveBeenCalled();
+  });
+
+  it('has one row, at its newest version, when the calls are folded', () => {
+    draw([included('create_artifact', 1), included('update_artifact', 2)]);
+    expect(links()).toHaveLength(1);
+    expect(screen.getByText('Version 2')).toBeInTheDocument();
+    expect(screen.queryByText('Not shared with this chat.')).not.toBeInTheDocument();
   });
 });
 

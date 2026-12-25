@@ -34,7 +34,7 @@ export { default as useFavorites } from './useFavorites';
 export { default as useToolFavorites } from './useToolFavorites';
 export { default as useIsActiveItem } from './useIsActiveItem';
 export { default as useLocalStorage } from './useLocalStorage';
-export { default as useDocumentTitle } from './useDocumentTitle';
+export { default as useDocumentTitle, usePageTitle } from './useDocumentTitle';
 export { default as useMessageHandler } from './useMessageHandler';
 export { default as useOriginNavigate } from './useOriginNavigate';
 export { default as useGenerations } from './useGenerations';

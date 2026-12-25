@@ -1,6 +1,7 @@
 import { logger } from '@librechat/data-schemas';
 import { BashExecutionToolDefinition, Providers } from '@librechat/agents';
 import {
+  callerMay,
   Tools,
   resolveSubagents,
   Constants,
@@ -11,6 +12,9 @@ import {
   paramEndpoints,
   isAgentsEndpoint,
   AgentCapabilities,
+  isSpreadsheetMimeType,
+  hasModelReadableText,
+  hasInferredLLMDeliveryPath,
   resolveAllowedStatefulCodeEnvironments,
   hasActivePiiFields,
   hasActivePiiPatterns,
@@ -83,6 +87,7 @@ import type { TurnUsage } from '~/insights/record';
 import type { MCPSignIn } from '~/mcp/signin';
 import type { TurnSource } from './scope';
 import {
+  hasSelectedSkills,
   injectSkillCatalog,
   resolveSkillCatalog,
   resolveManualSkills,
@@ -122,11 +127,6 @@ import {
   getThreadData,
 } from '~/utils';
 import {
-  appendAgentInstructionTail,
-  recordConfiguredInstructions,
-  captureConfiguredAdditionalInstructions,
-} from './instructionTail';
-import {
   normalizeServerName,
   requiresEphemeralUserConnection,
   splitMCPToolKey,
@@ -138,12 +138,24 @@ import {
   retainAgentInferenceInput,
 } from './inference';
 import {
+  recordConfiguredInstructions,
+  captureConfiguredAdditionalInstructions,
+} from './instructionTail';
+import {
   formatChatProjectInstructions,
   hydrateChatProjectContextResources,
 } from '../projects/context';
+import {
+  CodeInterpreterSpreadsheetUnavailableError,
+  isFatalAgentInitializationError,
+} from './errors';
 import { assertChatProjectInstructions, ChatProjectResourcesChangedError } from '../projects/turn';
+import { AGENT_TEMPORAL_INSTRUCTIONS_KEY, getTemporalAgentInstructions } from './contextUpdates';
+import { registerMemoryTools, memoryToolUsageGuard, agentHasInlineMemoryTools } from './memory';
 import { extractAgentContent, extractSkillContent } from '../protection/adapters/submissions';
 import { selectCodeFileGenerations, planCodeSnapshotMounts } from '~/files/code/destinations';
+import { getPromptTime, isDatedByConversation, isStableContextEnabled } from './promptCache';
+import { getGoogleInputTokenLimit, getGoogleOutputReserve } from '~/endpoints/google/llm';
 import { createConfiguredContentInspector, inspectContent } from '../protection/runtime';
 import { assertAgentAttachmentLimits, isModelBoundAttachmentFile } from './attachments';
 import { narrowGrantedTools, omittedSignInServers } from '~/agents/authority/execution';
@@ -153,17 +165,15 @@ import { assertModelBoundContent } from '../middleware/modelBoundContent';
 import { createRepositoryInstructionPrefetch } from '~/code/instructions';
 import { resolveAttachedWorkspaceReadFileLines } from '~/code/workspace';
 import { workspaceLifecycleDefinitions } from '~/code/worktree-tools';
-import { getPromptTime, isStableContextEnabled } from './promptCache';
 import { isValidInstructionsPromptLink } from './instructions/linked';
 import { PARTIAL_RESOLVED_CONVERSATION } from './conversationSymbols';
-import { registerMemoryTools, memoryToolUsageGuard } from './memory';
 import { isImplicitStatefulCodeRouteAvailable } from '~/code/config';
 import { isEditableImageFile } from '~/tools/toolkits/imageContext';
 import { hasImageEditResourceTool } from '~/tools/toolkits/mapping';
-import { AGENT_TEMPORAL_INSTRUCTIONS_KEY } from './contextUpdates';
+import { prepareQueuedFileSearchContext } from '~/files/rag/queued';
 import { applyIntentLabels, sanitizeIntentLabels } from './intent';
 import { prepareQueuedCodeFileContext } from '~/files/code/queued';
-import { getGoogleInputTokenLimit } from '~/endpoints/google/llm';
+import { ContextPartKeys, contributeContext } from './systemParts';
 import { registerArtifactTools } from '~/exhibit/tools/register';
 import { ContentFilterError } from '../middleware/contentFilter';
 import { resolveToolRoleGrants } from '~/tools/rolePermissions';
@@ -171,8 +181,8 @@ import { createRequestAgentExecutionContext } from './runtime';
 import { resolveTurnDeliveryRouting } from './files/delivery';
 import { filterFilesByEndpointRuntimeConfig } from '~/files';
 import { isTemporaryTurn } from '~/conversations/retention';
+import { readUpstreamSource } from '~/auth/openid/upstream';
 import { getCodeFileLocation } from '~/files/code/priming';
-import { isFatalAgentInitializationError } from './errors';
 import { assertToolOptionsWithinLimits } from './options';
 import { hasActiveFilePolicy } from '../protection/files';
 import { limitToolSurfaceForModel } from '~/tools/clamp';
@@ -180,6 +190,7 @@ import { resolveAgentCodeExecution } from '~/code/agent';
 import { hasActiveFileFieldPolicy } from '~/protection';
 import { applyBackgroundToolCalls } from './background';
 import { admitCurrentFileBudget } from './files/budget';
+import { keepsSkillReferences } from '~/skills/codeEnv';
 import { allowsFileResource } from '~/files/consumers';
 import { applyDeferredToolLoading } from './deferral';
 import { shouldGuideSkill } from '~/skills/learning';
@@ -188,6 +199,7 @@ import { markProjectFile } from '~/files/rag/owner';
 import { generateArtifactsPrompt } from '~/prompts';
 import { resolveVision } from '~/endpoints/vision';
 import { getAgentInferencePolicy } from './input';
+import { resolveA2ATools } from './a2a/context';
 import { getProviderConfig } from '~/endpoints';
 import { primeResources } from './resources';
 import { pinAgentModel } from './pin';
@@ -250,6 +262,7 @@ function sumUniqueBytes(files: Array<{ file_id?: string; bytes?: number }>): num
 const temporalSpecialVarRegex = /{{\s*(current_date|current_datetime|iso_datetime)\s*}}/i;
 const geminiModelVersionRegex = /^gemini-(\d+)(?:\.(\d+))?(?:-|$)/;
 const googleToolCombinationTextModels = [
+  'gemini-helium',
   'gemini-3-flash-preview',
   'gemini-3-pro-preview',
   'gemini-3.1-flash-lite',
@@ -327,28 +340,6 @@ function hasTemporalSpecialVars(text: string): boolean {
   return temporalSpecialVarRegex.test(text);
 }
 
-function appendAdditionalInstructions(
-  agent: Agent,
-  text?: string | null,
-  options: { stable?: boolean } = {},
-): void {
-  appendAgentInstructionTail(
-    agent as Agent & { configuredAdditionalInstructions?: string },
-    text,
-    options,
-  );
-}
-
-function appendProjectContextInstructions(
-  agent: Agent,
-  context: ResolvedChatProjectContext | null | undefined,
-): void {
-  const instruction = formatChatProjectInstructions(context);
-  if (instruction === '' || agent.additional_instructions?.includes(instruction)) {
-    return;
-  }
-  appendAdditionalInstructions(agent, instruction);
-}
 function addProjectFilesToFileSearch(
   resources: AgentToolResources | undefined,
   files: readonly TFile[] | undefined,
@@ -551,13 +542,6 @@ export function resolveResendToolResources({
     }
   }
   return toolResourceSet;
-}
-
-function getMaxCatalogSkills(runtime: AgentExecutionContext): number | undefined {
-  const endpoints = runtime.appConfig?.endpoints as
-    | Record<string, { skills?: { maxCatalogSkills?: number } } | undefined>
-    | undefined;
-  return endpoints?.[EModelEndpoint.agents]?.skills?.maxCatalogSkills;
 }
 
 function getToolName(tool: unknown): string | undefined {
@@ -867,6 +851,12 @@ export type InitializedAgent = Agent & {
   requestScopedConnections?: RequestScopedMCPConnectionStore;
   /** Serializable tool definitions for event-driven execution */
   toolDefinitions?: LCTool[];
+  /** Tool names the agent asked for, before loading; tells an unavailable tool from a removed one. */
+  selectedToolNames?: string[];
+  /** Binds the agents SDK's dispatcher tool (set by the turn context's tool plan). */
+  toolDispatch?: boolean;
+  /** Tools as loaded, before a turn-context tool plan replaced them; isolated subagents keep these. */
+  liveTools?: { toolDefinitions?: LCTool[]; toolRegistry?: LCToolRegistry };
   /** Both-direction identity aliases for MCP tools whose key spelling changed */
   mcpToolAliases?: MCPToolAlias[];
   /** Precomputed flag indicating if any tools have defer_loading enabled (for efficient runtime checks) */
@@ -1105,6 +1095,9 @@ export interface InitializeAgentParams {
   isInitialAgent?: boolean;
   /** Enables authoritative ChatProject guidance/resources for conversation graph agents. */
   useChatProjectContext?: boolean;
+  /** `false` when the first agent of the run does not use a project's instructions, which then
+   *  reach none of the others. The project's files stay available. */
+  useProjectInstructions?: boolean;
   /** Accessible skill IDs for this user (pre-computed by the caller via ACL query) */
   accessibleSkillIds?: import('mongoose').Types.ObjectId[];
   /** Whether skill file authoring should be exposed even before a user has viewable skills. */
@@ -1203,11 +1196,11 @@ export interface InitializeAgentDbMethods extends EndpointDbMethods {
     toolSet: Set<EToolResources>,
     ownerScope?: FileOwnerScope,
   ) => Promise<unknown[]>;
-  /** Get conversation file IDs */
-  getConvoFiles: (conversationId: string) => Promise<string[] | null>;
+  /** Get conversation file IDs; with `user`, only from a conversation of theirs */
+  getConvoFiles: (conversationId: string, user?: string) => Promise<string[] | null>;
   /** The file ids the conversation leaves out of later turns. Read only when the request did
    *  not already load the conversation. */
-  getConvoExcludedFiles?: (conversationId: string) => Promise<string[] | null>;
+  getConvoExcludedFiles?: (conversationId: string, user?: string) => Promise<string[] | null>;
   /** Get code-generated files by conversation ID and the file_ids
    *  referenced from messages in the current thread (collected via
    *  `messages.files[].file_id` during thread walk). */
@@ -1334,9 +1327,10 @@ export async function initializeAgent(
     inputAgent.tools == null
       ? inputAgent.tools
       : narrowGrantedTools(params.req, inputAgent.id, inputAgent.tools);
+  const a2aTools = resolveA2ATools(inputAgent, runtime.appConfig?.endpoints?.agents);
   const agent =
-    shouldUseChatProjectContext || grantedTools !== inputAgent.tools
-      ? { ...inputAgent, tools: grantedTools }
+    shouldUseChatProjectContext || grantedTools !== inputAgent.tools || a2aTools != null
+      ? { ...inputAgent, tools: a2aTools ?? grantedTools }
       : inputAgent;
   /**
    * Before anything appends to the instruction tail: the author's text is the
@@ -1352,18 +1346,33 @@ export async function initializeAgent(
   const skillsGranted =
     narrowGrantedTools(params.req, inputAgent.id, [AgentCapabilities.skills]).length > 0;
   const accessibleSkillIds = skillsGranted ? params.accessibleSkillIds : [];
+  /** Decided here from the agent being set up, so one agent's picks never reach another. */
+  const selectedByAgent = hasSelectedSkills(agent);
   const { user, appConfig } = runtime;
   const requestFileOwnerId = user?.id;
   const requestFileOwnerScope: FileOwnerScope | undefined = requestFileOwnerId
     ? { userId: requestFileOwnerId, tenantId: user?.tenantId }
     : undefined;
 
-  if (shouldUseChatProjectContext && runtime.chatProjectContext?.instructions.trim()) {
+  if (
+    shouldUseChatProjectContext &&
+    params.useProjectInstructions !== false &&
+    callerMay(agent, 'instructions') &&
+    runtime.chatProjectContext?.instructions.trim()
+  ) {
     assertChatProjectInstructions({
       context: runtime.chatProjectContext,
       filters: appConfig?.filters,
     });
-    appendProjectContextInstructions(agent, runtime.chatProjectContext);
+    const projectInstructions = formatChatProjectInstructions(runtime.chatProjectContext);
+    /** An agent whose own tail already carries the project text keeps it once. */
+    if (
+      projectInstructions !== '' &&
+      !agent.additional_instructions?.includes(projectInstructions)
+    ) {
+      recordConfiguredInstructions(agent, projectInstructions);
+      contributeContext(agent, ContextPartKeys.project, projectInstructions);
+    }
   }
 
   if (!db) {
@@ -1528,6 +1537,7 @@ export async function initializeAgent(
   }
   if (
     isAgentsEndpoint(endpointOption?.endpoint) &&
+    a2aTools == null &&
     allowedProviders.size > 0 &&
     !allowedProviders.has(agent.provider)
   ) {
@@ -1557,6 +1567,7 @@ export async function initializeAgent(
   let alwaysApplySkillPrimes: ResolvedAlwaysApplySkill[] | undefined;
   let extraAllowedToolNames: string[] = [];
   let perSkillExtras: Map<string, string[]> = new Map();
+  const skillConfig = appConfig?.endpoints?.[EModelEndpoint.agents]?.skills;
   let resolvedSkillCatalog: ResolvedSkillCatalog | undefined;
   if (hasSkillAccess) {
     const [manualPrimesResult, alwaysApplyPrimesResult, catalogResult] = await Promise.all([
@@ -1568,6 +1579,7 @@ export async function initializeAgent(
             userId: user?.id,
             skillStates: params.skillStates,
             defaultActiveOnShare: params.defaultActiveOnShare,
+            selectedByAgent,
           })
         : Promise.resolve<ResolvedManualSkill[] | undefined>(undefined),
       db.listAlwaysApplySkills
@@ -1577,6 +1589,7 @@ export async function initializeAgent(
             userId: user?.id,
             skillStates: params.skillStates,
             defaultActiveOnShare: params.defaultActiveOnShare,
+            selectedByAgent,
           })
         : Promise.resolve<ResolvedAlwaysApplySkill[] | undefined>(undefined),
       hasActivePiiFields(appConfig?.filters?.skills?.pii, ['name', 'description'])
@@ -1586,7 +1599,8 @@ export async function initializeAgent(
             userId: user?.id,
             skillStates: params.skillStates,
             defaultActiveOnShare: params.defaultActiveOnShare,
-            maxCatalogSkills: getMaxCatalogSkills(runtime),
+            selectedByAgent,
+            maxCatalogSkills: skillConfig?.maxCatalogSkills,
           })
         : Promise.resolve<ResolvedSkillCatalog | undefined>(undefined),
     ]);
@@ -1675,6 +1689,15 @@ export async function initializeAgent(
 
   const effectiveToolNames =
     extraAllowedToolNames.length > 0 ? [...baseToolNames, ...extraAllowedToolNames] : baseToolNames;
+  // The primary preflight cannot see children or the tools contributed by selected skills.
+  if (params.req && (!isInitialAgent || extraAllowedToolNames.length > 0)) {
+    const prepare = readUpstreamSource(params.req, user)?.prepare;
+    if (prepare) {
+      await prepare(
+        effectiveToolNames === baseToolNames ? agent : { ...agent, tools: effectiveToolNames },
+      );
+    }
+  }
   const requestedToolNames = effectiveToolNames;
   const provider = agent.provider;
   agent.endpoint = provider;
@@ -1712,17 +1735,22 @@ export async function initializeAgent(
   );
   const finalModelOptions = pinAgentModel(modelOptions, agent.model);
 
-  const options: InitializeResultBase = await getOptions({
-    runtime: {
-      appConfig,
-      user,
-      requestBody: runtime.requestBody,
-    },
-    endpoint: provider,
-    model_parameters: finalModelOptions,
-    inferenceParameters: inference.customParameters,
-    db,
-  });
+  /** A remote agent calls no model of ours, so a missing key for one must not stop it. */
+  const options: InitializeResultBase =
+    a2aTools != null
+      ? { llmConfig: { model: agent.model ?? undefined } }
+      : await getOptions({
+          runtime: {
+            appConfig,
+            user,
+            requestBody: runtime.requestBody,
+          },
+          endpoint: provider,
+          model_parameters: finalModelOptions,
+          inferenceParameters: inference.customParameters,
+          db,
+          signal: params.signal,
+        });
 
   const llmConfig = options.llmConfig as Record<string, unknown>;
   const webSearchDenied =
@@ -1830,7 +1858,7 @@ export async function initializeAgent(
   if (authorizedRunFiles === undefined && conversationId != null) {
     excludedFileIds =
       readResolvedExcludedFiles(runtime, conversationId) ??
-      (await db.getConvoExcludedFiles?.(conversationId)) ??
+      (await db.getConvoExcludedFiles?.(conversationId, requestFileOwnerId)) ??
       [];
   }
   const leftOut = new Set(excludedFileIds);
@@ -1920,9 +1948,12 @@ export async function initializeAgent(
       isRootTurn
         ? []
         : (readResolvedConversationFiles(runtime, conversationId) ??
-          db.getConvoFiles(conversationId)),
+          db.getConvoFiles(conversationId, requestFileOwnerId)),
       needsThreadWalk && getThreadMessages
-        ? getThreadMessages({ conversationId }, 'messageId parentMessageId files attachments')
+        ? getThreadMessages(
+            { conversationId, ...(requestFileOwnerId && { user: requestFileOwnerId }) },
+            'messageId parentMessageId files attachments',
+          )
         : null,
     ]);
     const included = (ids: string[]): string[] =>
@@ -2100,6 +2131,17 @@ export async function initializeAgent(
   } else if (sentRequestFiles.length > 0 || toolFileIds.length > 0) {
     currentFiles = requestUsageFiles.concat(toolUsageFiles);
   }
+  const unextractedCodeSpreadsheets = new Set<string>(
+    (currentFiles ?? [])
+      .filter(
+        (file) =>
+          file.llmDeliveryPath === 'none' &&
+          !hasModelReadableText(file) &&
+          hasInferredLLMDeliveryPath(file) &&
+          isSpreadsheetMimeType(file.metadata?.routingMimeType ?? file.type ?? ''),
+      )
+      .map((file) => file.file_id),
+  );
   if (currentFiles?.length) {
     currentFiles = applyTurnDelivery(currentFiles, {
       routing: deliveryRouting,
@@ -2695,7 +2737,10 @@ export async function initializeAgent(
    * per-agent opt-in. The runtime instances are created in the tool service.
    * A temporary turn never changes stored memories, so it registers neither tool.
    */
-  const agentRequestsMemory = (agent.tools ?? []).includes(Tools.memory);
+  const agentRequestsMemory = agentHasInlineMemoryTools({
+    tools: agent.tools,
+    memory_access: agent.memory_access,
+  });
   const inlineMemoryRegistered =
     params.memoryAvailable === true && agentRequestsMemory && !temporaryTurn;
   if (inlineMemoryRegistered) {
@@ -2706,7 +2751,8 @@ export async function initializeAgent(
     });
     toolDefinitions = memoryResult.toolDefinitions;
     recordCapabilityToolNames(AgentCapabilities.memory, memoryResult.toolNames);
-    appendAdditionalInstructions(agent, memoryToolUsageGuard);
+    recordConfiguredInstructions(agent, memoryToolUsageGuard);
+    contributeContext(agent, ContextPartKeys.memoryGuard, memoryToolUsageGuard);
   } else if (agentRequestsMemory) {
     logger.debug(
       `[initializeAgent] Agent "${agent.id}" requests memory but memoryAvailable=${String(params.memoryAvailable)}, temporary=${String(temporaryTurn)}; skipping set_memory + delete_memory registration.`,
@@ -2736,6 +2782,7 @@ export async function initializeAgent(
   if (artifactToolsEnabled === true && db.getRoleByName) {
     const artifactResult = await registerArtifactTools({
       logger,
+      config: appConfig,
       toolRegistry,
       toolDefinitions,
       user,
@@ -2921,7 +2968,12 @@ export async function initializeAgent(
     }
   }
 
-  let temporalInstructions: string | undefined;
+  let temporalInstructions: string | undefined =
+    !instructionsPromptLink && isStableContextEnabled(appConfig)
+      ? getTemporalAgentInstructions(
+          (agent as { dynamicToolContextMap?: Record<string, unknown> }).dynamicToolContextMap,
+        )
+      : undefined;
   if (agent.instructions && agent.instructions !== '') {
     const resolvedInstructions = replaceSpecialVars({
       text: agent.instructions,
@@ -2942,7 +2994,7 @@ export async function initializeAgent(
       });
       agent.instructions = undefined;
       recordConfiguredInstructions(agent, instructionTemplate);
-      if (isStableContextEnabled(appConfig)) {
+      if (isDatedByConversation(appConfig, runtime)) {
         if (
           hasActivePiiFields(appConfig?.filters?.agentInstructions?.pii, [
             'additional_instructions',
@@ -2955,7 +3007,7 @@ export async function initializeAgent(
         }
         temporalInstructions = resolvedInstructions;
       } else {
-        appendAdditionalInstructions(agent, resolvedInstructions, { stable: false });
+        contributeContext(agent, ContextPartKeys.temporal, resolvedInstructions);
       }
     } else {
       agent.instructions = resolvedInstructions;
@@ -2985,7 +3037,10 @@ export async function initializeAgent(
       endpoint: agent.provider,
       artifacts: agent.artifacts,
     });
-    appendAdditionalInstructions(agent, artifactsPromptResult);
+    if (artifactsPromptResult) {
+      recordConfiguredInstructions(agent, artifactsPromptResult);
+      contributeContext(agent, ContextPartKeys.artifacts, artifactsPromptResult);
+    }
   }
 
   let skillCount = 0;
@@ -3028,7 +3083,9 @@ export async function initializeAgent(
       workspaceDetachedCommands: trustedCodeExecutionContext.codeWorkspace?.detachedCommands,
       skillStates: params.skillStates,
       defaultActiveOnShare: params.defaultActiveOnShare,
-      maxCatalogSkills: getMaxCatalogSkills(runtime),
+      selectedByAgent,
+      maxCatalogSkills: skillConfig?.maxCatalogSkills,
+      maxCatalogDescriptionChars: skillConfig?.maxCatalogDescriptionChars,
       resolvedCatalog: resolvedSkillCatalog,
     });
     toolDefinitions = skillResult.toolDefinitions;
@@ -3200,6 +3257,7 @@ export async function initializeAgent(
 
   const agentMaxContextNum = Number(agentMaxContextTokens) || DEFAULT_MAX_CONTEXT_TOKENS;
   const maxOutputTokensNum = Number(maxOutputTokens) || 0;
+  const outputReserve = getGoogleOutputReserve(tokensModel ?? '', maxOutputTokensNum);
   const sharedInputLimit =
     agent.provider === Providers.GOOGLE || agent.provider === Providers.VERTEXAI
       ? (getGoogleInputTokenLimit(tokensModel ?? '', maxOutputTokensNum) ?? Infinity)
@@ -3210,7 +3268,7 @@ export async function initializeAgent(
   const contextWindow = modelContextTokens ?? contextLimit ?? DEFAULT_MAX_CONTEXT_TOKENS;
   const baseContextTokens = Math.max(
     0,
-    Math.min(contextWindow - maxOutputTokensNum, sharedInputLimit, contextLimit ?? Infinity),
+    Math.min(contextWindow - outputReserve, sharedInputLimit, contextLimit ?? Infinity),
   );
 
   const toMongoFiles = (files: Array<TFile | undefined> | undefined): IMongoFile[] =>
@@ -3268,6 +3326,21 @@ export async function initializeAgent(
       files: [...finalAttachments, ...requestAttachments, ...agentContextAttachments],
     });
   }
+  const currentTurnFileIds = new Set(
+    (authorizedRunFiles ?? sentRequestFiles).map((file) => file.file_id),
+  );
+  if (
+    unextractedCodeSpreadsheets.size > 0 &&
+    requestAttachments.some(
+      (file) =>
+        currentTurnFileIds.has(file.file_id) &&
+        unextractedCodeSpreadsheets.has(file.file_id) &&
+        file.llmDeliveryPath === 'text' &&
+        !hasModelReadableText(file),
+    )
+  ) {
+    throw new CodeInterpreterSpreadsheetUnavailableError();
+  }
   const currentRequestFileIds = new Set(requestFileIds);
   const currentRequestAttachments: TFile[] = (finalRequestAttachments ?? [])
     .filter((file): file is TFile => file != null && currentRequestFileIds.has(file.file_id))
@@ -3307,6 +3380,12 @@ export async function initializeAgent(
     skillCodeFileLocation === 'sandbox' || primes == null
       ? primes
       : primes.map((prime) => ({ ...prime, codeFileLocation: skillCodeFileLocation }));
+  const tagStoredReferences = <T extends ResolvedSkillPrime>(
+    primes: T[] | undefined,
+  ): T[] | undefined =>
+    primes?.map((prime) =>
+      keepsSkillReferences(prime, appConfig) ? { ...prime, storedReferences: true } : prime,
+    );
   /** Only the primary agent's primes reach the model, so only those can carry the learning footer. */
   const guided = (prime: ResolvedSkillPrime): boolean =>
     shouldGuideSkill({ req: params.req, skill: prime, authoring: skillAuthoringAvailable });
@@ -3330,6 +3409,7 @@ export async function initializeAgent(
     tool_resources: runtimeToolResources,
     userMCPAuthMap,
     toolDefinitions,
+    selectedToolNames: requestedToolNames,
     hasDeferredTools,
     mcpToolAliases,
     backgroundToolNames,
@@ -3353,8 +3433,10 @@ export async function initializeAgent(
     skillCount,
     accessibleSkillIds: executableSkillIds,
     activeSkillNames,
-    manualSkillPrimes: guidePrimes(tagPrimeLocation(manualSkillPrimes)),
-    alwaysApplySkillPrimes: guidePrimes(tagPrimeLocation(alwaysApplySkillPrimes)),
+    manualSkillPrimes: guidePrimes(tagStoredReferences(tagPrimeLocation(manualSkillPrimes))),
+    alwaysApplySkillPrimes: guidePrimes(
+      tagStoredReferences(tagPrimeLocation(alwaysApplySkillPrimes)),
+    ),
     attachments: compatibilityAttachments,
     requestAttachments,
     currentRequestAttachments,
@@ -3376,7 +3458,7 @@ export async function initializeAgent(
         : Math.max(
             1024,
             Math.round(
-              Math.min(agentMaxContextNum - maxOutputTokensNum, sharedInputLimit) *
+              Math.min(agentMaxContextNum - outputReserve, sharedInputLimit) *
                 (1 - DEFAULT_RESERVE_RATIO),
             ),
           ),
@@ -3387,15 +3469,16 @@ export async function initializeAgent(
   };
 
   prepareQueuedCodeFileContext(initializedAgent, [initializedAgent], user?.id);
+  const queuedSearchContext = prepareQueuedFileSearchContext(initializedAgent);
   const queuedFileContext = initializedAgent.dynamicToolContextMap?.queued_code_files;
   const oversizedFileContext = initializedAgent.dynamicToolContextMap?.oversized_code_files;
-  const modelBoundCodeNotes = [queuedFileContext, oversizedFileContext]
+  const modelBoundQueuedNotes = [queuedFileContext, oversizedFileContext, queuedSearchContext]
     .filter((note): note is string => typeof note === 'string')
     .map((content) => ({ content }));
-  if (modelBoundCodeNotes.length > 0) {
+  if (modelBoundQueuedNotes.length > 0) {
     assertModelBoundContent({
       filters: appConfig?.filters,
-      files: modelBoundCodeNotes,
+      files: modelBoundQueuedNotes,
     });
   }
 

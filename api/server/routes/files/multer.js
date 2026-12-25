@@ -1,8 +1,12 @@
-const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const multer = require('multer');
-const { sanitizeFilename, createCustomError } = require('@librechat/api');
+const {
+  sanitizeFilename,
+  createCustomError,
+  prepareStagingDir,
+  withStagingCleanup,
+} = require('@librechat/api');
 const { logger } = require('@librechat/data-schemas');
 const {
   mergeFileConfig,
@@ -13,7 +17,7 @@ const {
 } = require('librechat-data-provider');
 const { getAppConfig } = require('~/server/services/Config');
 
-const createStorage = ({ uniqueTempPath = false } = {}) =>
+const createDiskStorage = ({ uniqueTempPath = false } = {}) =>
   multer.diskStorage({
     destination: function (req, file, cb) {
       // 检查是否有已验证的用户
@@ -21,11 +25,10 @@ const createStorage = ({ uniqueTempPath = false } = {}) =>
         return cb(new Error('User is not authenticated. Please refresh webpage.'));
       }
       const appConfig = req.config;
-      const outputPath = path.join(appConfig.paths.uploads, 'temp', req.user.id);
+      const root = path.join(appConfig.paths.uploads, 'temp', req.user.id);
+      let outputPath;
       try {
-        if (!fs.existsSync(outputPath)) {
-          fs.mkdirSync(outputPath, { recursive: true });
-        }
+        outputPath = prepareStagingDir(root, file, uniqueTempPath);
       } catch (error) {
         logger.error(
           `Failed to prepare upload directory: ${error instanceof Error ? error.message : String(error)}`,
@@ -50,6 +53,8 @@ const createStorage = ({ uniqueTempPath = false } = {}) =>
       cb(null, stagedFilename);
     },
   });
+
+const createStorage = (options) => withStagingCleanup(createDiskStorage(options));
 
 const storage = createStorage();
 

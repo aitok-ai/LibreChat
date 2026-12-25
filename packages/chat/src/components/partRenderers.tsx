@@ -3,11 +3,13 @@ import {
   Tools,
   Constants,
   ContentTypes,
+  A2A_STEP_TOOL,
   ToolCallTypes,
   WORKSPACE_INTERRUPTED_NOTICE,
   WORKSPACE_QUARANTINED_NOTICE,
   isActionTool,
   isArtifactLocked,
+  isArtifactIncluded,
   imageGenTools,
   hasToolCallErrorPrefix,
   stripToolCallErrorPrefix,
@@ -51,6 +53,7 @@ import RetrievalCall from './parts/Retrieval';
 import ExecuteCode from './parts/ExecuteCode';
 import CodeAnalyze from './parts/CodeAnalyze';
 import MemoryCall from './parts/MemoryCall';
+import RemoteStep from './parts/RemoteStep';
 import SkillCall from './parts/SkillCall';
 import SteerPart from './parts/SteerPart';
 import Container from './parts/Container';
@@ -189,7 +192,7 @@ const orLocked =
   (render: ToolRenderer): ToolRenderer =>
   (props) => {
     const { name = '', output, progress, runStepStatus } = props.toolCall;
-    return isArtifactLocked(output) ? (
+    return isArtifactLocked(output) || isArtifactIncluded(output) ? (
       <LockedArtifact
         name={name}
         output={output ?? ''}
@@ -421,6 +424,9 @@ const buildTools = (): Record<string, ToolRenderer> => ({
   retrieval: renderRetrieval,
   [Tools.web_search]: renderWebSearch,
   [Constants.SUBAGENT]: renderSubagent,
+  [A2A_STEP_TOOL]: ({ part: _part, info: _info, matchInfo: _matchInfo, ...props }) => (
+    <RemoteStep {...props} />
+  ),
 });
 
 const renderDefaultTool: ToolRenderer = ({
@@ -495,10 +501,12 @@ const FEEDBACK_SUFFIX = '\n Please fix your mistakes.';
 /**
  * A host notice is the whole message of a failed host tool call, in either envelope the call can
  * persist: the SDK's `Error: …` feedback, or `Error: [tool] tool call failed: …` from a background
- * run. MCP, action and client tools never carry one, so their output cannot impersonate it.
+ * run. MCP, action and client tools and the steps of a remote agent never carry one, so their
+ * output cannot impersonate it.
  */
 function workspaceNotice({ name, output, clientToolCall }: AgentToolCall): NoticeLabel | undefined {
   if (clientToolCall || output == null || name == null) return undefined;
+  if (name === A2A_STEP_TOOL) return undefined;
   if (name.includes(Constants.mcp_delimiter) || isActionTool(name)) return undefined;
   if (hasToolCallErrorPrefix(output))
     return WORKSPACE_NOTICES.get(stripToolCallErrorPrefix(output));

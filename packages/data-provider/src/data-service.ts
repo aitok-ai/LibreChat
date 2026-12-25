@@ -1,6 +1,26 @@
 import { isAxiosError } from 'axios';
 import type { AxiosResponse } from 'axios';
 import type {
+  AgentChannel,
+  ActivateAgentChannel,
+  SlackChannelManifest,
+  SlackAppPage,
+  SlackAppRegistration,
+  ConfigureSlackApp,
+  SlackWorkspaceStatus,
+  SlackBotManagers,
+  SlackBotManager,
+  SlackWorkspaceConnect,
+  SlackWorkspaceDetail,
+  SlackWorkspaceRoutePage,
+  SlackWorkspaceRouteStatus,
+  SetSlackWorkspaceRoute,
+  SlackChannelOptions,
+  SlackWorkspaceRoutes,
+  AssignSlackWorkspaceRoute,
+  RemoveSlackWorkspaceRoute,
+} from './types/channels';
+import type {
   ConnectionInstallRequest,
   ConnectionBindRequest,
   ConnectionMarkRequest,
@@ -17,22 +37,6 @@ import type {
   EventSources,
   EventSource,
 } from './types/connections';
-import type {
-  AgentChannel,
-  ActivateAgentChannel,
-  SlackChannelManifest,
-  SlackAppPage,
-  SlackAppRegistration,
-  ConfigureSlackApp,
-  SlackWorkspaceStatus,
-  SlackBotManagers,
-  SlackBotManager,
-  SlackWorkspaceConnect,
-  SlackWorkspaceDetail,
-  SlackWorkspaceRoutePage,
-  SlackWorkspaceRouteStatus,
-  SetSlackWorkspaceRoute,
-} from './types/channels';
 import type {
   SubscriptionCreateInput,
   SubscriptionUpdateInput,
@@ -59,6 +63,14 @@ import type {
   DiscordBindingStatus,
   DiscordGuildSummary,
 } from './types/discord';
+import type {
+  TIntegrationList,
+  IntegrationAccount,
+  IntegrationFeature,
+  IntegrationProvider,
+  TIntegrationDisconnect,
+  TIntegrationConnectStart,
+} from './types/integrations';
 import type {
   TInsightsParams,
   TInsightsResponse,
@@ -205,8 +217,13 @@ export async function submitResponseReviewDecision(
 export function createAgentChannel(
   agentId: string,
   credentialMode: AgentChannel['credentialMode'] = 'shared',
+  threadContext?: AgentChannel['threadContext'],
 ): Promise<AgentChannel> {
-  return request.post(endpoints.agentChannels(agentId), { type: 'slack', credentialMode });
+  return request.post(endpoints.agentChannels(agentId), {
+    type: 'slack',
+    credentialMode,
+    threadContext,
+  });
 }
 
 export function getAgentChannelManifest(
@@ -244,6 +261,14 @@ export function changeAgentChannelMode(
   return request.patch(endpoints.agentChannels(agentId, channelId), { credentialMode, revision });
 }
 
+export function setAgentChannelThreadContext(
+  agentId: string,
+  channelId: string,
+  threadContext: NonNullable<AgentChannel['threadContext']>,
+): Promise<AgentChannel> {
+  return request.patch(endpoints.agentChannels(agentId, channelId), { threadContext });
+}
+
 export function deleteAgentChannel(agentId: string, channelId: string): Promise<void> {
   return request.delete(endpoints.agentChannels(agentId, channelId));
 }
@@ -251,8 +276,12 @@ export function deleteAgentChannel(agentId: string, channelId: string): Promise<
 export function createWorkspaceAgentChannel(
   agentId: string,
   workspaceId: string,
+  threadContext?: AgentChannel['threadContext'],
 ): Promise<AgentChannel> {
-  return request.post(`${endpoints.agentChannels(agentId)}/workspace-connections`, { workspaceId });
+  return request.post(`${endpoints.agentChannels(agentId)}/workspace-connections`, {
+    workspaceId,
+    threadContext,
+  });
 }
 
 export function getAgentChannelWorkspaceRoutes(
@@ -450,6 +479,44 @@ export function disconnectSlackWorkspace(workspaceId: string, revision: string):
 
 export function removeSlackWorkspace(workspaceId: string, revision: string): Promise<void> {
   return request.post(`${endpoints.slackWorkspaces(workspaceId)}/remove`, { revision });
+}
+
+export function getSlackWorkspaceChannels(
+  workspaceId: string,
+  query?: string,
+): Promise<SlackChannelOptions> {
+  return request.get(
+    `${endpoints.slackWorkspaces(workspaceId)}/channels${query ? `?q=${encodeURIComponent(query)}` : ''}`,
+  );
+}
+
+export function sendSlackWorkspaceTest(workspaceId: string): Promise<void> {
+  return request.post(`${endpoints.slackWorkspaces(workspaceId)}/test`, {});
+}
+
+export function getSlackWorkspaceRoutes(
+  workspaceId: string,
+  cursor?: string,
+): Promise<SlackWorkspaceRoutes> {
+  return request.get(
+    `${endpoints.slackWorkspaces(workspaceId)}/routes${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`,
+  );
+}
+
+export function assignSlackWorkspaceRoute(
+  workspaceId: string,
+  input: AssignSlackWorkspaceRoute,
+): Promise<{ revision: string }> {
+  return request.put(`${endpoints.slackWorkspaces(workspaceId)}/routes`, input);
+}
+
+export function removeSlackWorkspaceRoute(
+  workspaceId: string,
+  input: RemoveSlackWorkspaceRoute,
+): Promise<void> {
+  return request.deleteWithOptions(`${endpoints.slackWorkspaces(workspaceId)}/routes`, {
+    data: input,
+  });
 }
 
 export function cancelSlackWorkspaceInstall(flowId: string): Promise<void> {
@@ -783,23 +850,17 @@ export function getSharedLink(
 export function createSharedLink(
   conversationId: string,
   targetMessageId?: string,
-  snapshotFiles?: boolean,
+  choices?: t.TSharedLinkChoices,
 ): Promise<t.TSharedLinkResponse> {
-  return request.post(endpoints.createSharedLink(conversationId), {
-    targetMessageId,
-    snapshotFiles,
-  });
+  return request.post(endpoints.createSharedLink(conversationId), { targetMessageId, ...choices });
 }
 
 export function updateSharedLink(
   shareId: string,
   targetMessageId?: string,
-  snapshotFiles?: boolean,
+  choices?: t.TSharedLinkChoices,
 ): Promise<t.TSharedLinkResponse> {
-  return request.patch(endpoints.updateSharedLink(shareId), {
-    targetMessageId,
-    snapshotFiles,
-  });
+  return request.patch(endpoints.updateSharedLink(shareId), { targetMessageId, ...choices });
 }
 
 export function deleteSharedLink(shareId: string): Promise<m.TDeleteSharedLinkResponse> {
@@ -1202,9 +1263,13 @@ export const getFilePreview = (fileId: string): Promise<f.TFilePreview> => {
   return request.get(endpoints.filePreview(fileId));
 };
 
-/** Preview status for a snapshotted file served through a shared link. */
-export const getSharedFilePreview = (shareId: string, fileId: string): Promise<f.TFilePreview> => {
-  return request.get(endpoints.sharedFilePreview(shareId, fileId));
+/** Preview status for a file of a shared chat, opened by its link or its project. */
+export const getSharedFilePreview = (
+  shareId: string,
+  fileId: string,
+  projectId?: string,
+): Promise<f.TFilePreview> => {
+  return request.get(endpoints.sharedFilePreview(shareId, fileId, projectId));
 };
 
 export const getAgentFiles = (agentId: string): Promise<f.TFile[]> => {
@@ -1325,6 +1390,9 @@ export const deleteAgent = ({ agent_id }: m.DeleteAgentBody): Promise<void> => {
 
 export const getModelSpecHandoffs = (): Promise<ag.ModelSpecHandoffTarget[]> =>
   request.get(endpoints.agents({ path: 'handoff-targets' }));
+
+export const getA2AAgent = (id: string): Promise<ag.A2AAgentSummary> =>
+  request.get(endpoints.agents({ path: `a2a/${encodeURIComponent(id)}` }));
 
 export const listAgents = (params: ag.AgentListParams): Promise<ag.AgentListResponse> => {
   return request.get(
@@ -1548,6 +1616,18 @@ export const importConversationsFile = (data: FormData): Promise<t.TImportRespon
   return request.postMultiPart(endpoints.importConversation(), data);
 };
 
+export const inspectConversationExport = (data: FormData): Promise<t.ConversationImportJob> =>
+  request.postMultiPart(endpoints.conversationImportJobs(), data);
+
+export const getConversationImport = (): Promise<{ job: t.ConversationImportJob | null }> =>
+  request.get(endpoints.conversationImportJobs());
+
+export const updateConversationImport = (
+  id: string,
+  action: t.ConversationImportAction,
+): Promise<{ job: t.ConversationImportJob | null }> =>
+  request.post(endpoints.conversationImportJob(id), { action });
+
 export const uploadAvatar = (data: FormData): Promise<f.AvatarUploadResponse> => {
   return request.postMultiPart(endpoints.avatar(), data);
 };
@@ -1575,12 +1655,13 @@ export const getFileDownloadURL = async (
   return request.get(`${endpoints.files()}/download-url/${userId}/${file_id}`);
 };
 
-/** Blob download for a snapshotted file served through a shared link. */
+/** Blob download for a file of a shared chat, opened by its link or its project. */
 export const getSharedFileDownload = async (
   shareId: string,
   file_id: string,
+  projectId?: string,
 ): Promise<AxiosResponse> => {
-  return request.getResponse(endpoints.sharedFileDownload(shareId, file_id), {
+  return request.getResponse(endpoints.sharedFileDownload(shareId, file_id, projectId), {
     responseType: 'blob',
     headers: {
       Accept: 'application/octet-stream',
@@ -1747,6 +1828,13 @@ export function getProjectFiles(projectId: string): Promise<t.TChatProjectFile[]
   return request.get(endpoints.projectFiles(projectId));
 }
 
+/** A project's file, whoever added it, for anybody who can open the project. */
+export function getProjectFile(projectId: string, fileId: string): Promise<AxiosResponse> {
+  return request.getResponse(`${endpoints.projectFile(projectId, fileId)}?download=true`, {
+    responseType: 'blob',
+  });
+}
+
 export function getAvailableProjectFiles(
   projectId: string,
   params: q.ProjectAvailableFilesParams = {},
@@ -1766,6 +1854,54 @@ export function removeProjectFile(payload: {
   file_id: string;
 }): Promise<t.TChatProject> {
   return request.delete(endpoints.projectFile(payload.projectId, payload.file_id));
+}
+
+export function getProjectChatStatus(
+  conversationId: string,
+  targetMessageId?: string,
+): Promise<t.TProjectChatStatus> {
+  return request.get(endpoints.projectChatStatus(conversationId, targetMessageId));
+}
+
+export function listProjectChats(
+  projectId: string,
+  cursor?: string,
+): Promise<t.TProjectChatListResponse> {
+  return request.get(endpoints.projectChats(projectId, cursor));
+}
+
+/** Shares a chat as it is now, or brings the shared one up to date. */
+export function shareProjectChat({
+  projectId,
+  ...payload
+}: t.TShareProjectChatRequest): Promise<t.TProjectChat> {
+  return request.put(endpoints.projectChats(projectId), payload);
+}
+
+export function stopProjectChat({
+  projectId,
+  chatId,
+}: t.TStopProjectChatRequest): Promise<{ chatId: string }> {
+  return request.delete(endpoints.projectChat(projectId, chatId));
+}
+
+export function getProjectChat(
+  projectId: string,
+  chatId: string,
+): Promise<t.TProjectChatMessagesResponse> {
+  return request.get(endpoints.projectChat(projectId, chatId));
+}
+
+/** Copies a shared chat into one of the reader's own, in the same project. */
+export function continueProjectChat({
+  projectId,
+  chatId,
+  ...payload
+}: t.TContinueProjectChatRequest): Promise<t.TForkConvoResponse> {
+  return request.post(
+    withToolCallPreviews(endpoints.continueProjectChat(projectId, chatId)),
+    payload,
+  );
 }
 
 export function assignConversationToProject(
@@ -1883,7 +2019,7 @@ export function getOwnerMessageTexts(
  */
 export function getMessagesByConvoId(
   conversationId: string,
-  options?: { toolPreviews?: boolean },
+  options?: { toolPreviews?: boolean; signal?: AbortSignal },
 ): Promise<s.TMessage[]> {
   if (
     conversationId === config.Constants.NEW_CONVO ||
@@ -1892,7 +2028,9 @@ export function getMessagesByConvoId(
     return Promise.resolve([]);
   }
   const url = endpoints.messages({ conversationId });
-  return request.get(options?.toolPreviews === true ? withToolCallPreviews(url) : url);
+  return request.get(options?.toolPreviews === true ? withToolCallPreviews(url) : url, {
+    signal: options?.signal,
+  });
 }
 
 export function getToolCallPart(params: q.ToolCallPartParams): Promise<q.ToolCallPartResponse> {
@@ -2032,12 +2170,46 @@ export function getPullRequestConnection(): Promise<t.TPullRequestConnection> {
   return request.get(endpoints.pullRequestConnection());
 }
 
+export function getBackgroundSignIn(): Promise<t.TBackgroundSignInStatus> {
+  return request.get(endpoints.backgroundSignIn());
+}
+
+export function startBackgroundSignIn(returnTo: string): Promise<{ url: string }> {
+  return request.post(endpoints.backgroundSignIn(), { returnTo });
+}
+
+export function removeBackgroundSignIn(): Promise<void> {
+  return request.delete(endpoints.backgroundSignIn());
+}
+
 export function connectPullRequestAccount(): Promise<t.TPullRequestConnectStart> {
   return request.get(endpoints.pullRequestConnect());
 }
 
 export function disconnectPullRequestAccount(): Promise<void> {
   return request.delete(endpoints.pullRequestDisconnect());
+}
+
+export function getIntegrations(): Promise<TIntegrationList> {
+  return request.get(endpoints.integrations());
+}
+
+export function connectIntegration(
+  provider: IntegrationProvider,
+  params: { features: readonly IntegrationFeature[]; account?: string; privateRepos?: boolean },
+): Promise<TIntegrationConnectStart> {
+  return request.get(endpoints.integrationConnect(provider, params));
+}
+
+export function setIntegrationDefault(
+  id: string,
+  feature: IntegrationFeature,
+): Promise<IntegrationAccount> {
+  return request.put(endpoints.integrationDefault(id), { feature });
+}
+
+export function disconnectIntegration(id: string): Promise<TIntegrationDisconnect> {
+  return request.delete(endpoints.integrationAccount(id));
 }
 
 export function getPrompt(id: string): Promise<{ prompt: t.TPrompt }> {
@@ -2273,6 +2445,10 @@ export function createArtifact(payload: ex.TCreateArtifact): Promise<ex.TArtifac
   return request.post(endpoints.artifacts(), payload);
 }
 
+export function copyArtifact(id: string, payload: ex.TCopyArtifact): Promise<ex.TArtifactDetail> {
+  return request.post(endpoints.artifactCopy(id), payload);
+}
+
 export function getArtifact(id: string): Promise<ex.TArtifactView> {
   return request.get(endpoints.artifact(id));
 }
@@ -2288,6 +2464,39 @@ export function archiveArtifact(id: string, archived: boolean): Promise<ex.TArti
 
 export function deleteArtifact(id: string): Promise<void> {
   return request.delete(endpoints.artifact(id));
+}
+
+/** The answers come line by line as they are ready, each a `TLiveLine`. */
+export function runArtifactCalls(
+  id: string,
+  number: number,
+  payload: ex.TLiveRequest,
+  signal: AbortSignal,
+): Promise<Response> {
+  return request.authenticatedFetch(endpoints.artifactCalls(id, number), {
+    signal,
+    method: 'POST',
+    body: JSON.stringify(payload),
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+/** What the person has to be asked before the page of this version may call anything. */
+export function getArtifactQuestion(id: string, number: number): Promise<ex.TLiveQuestion> {
+  return request.get(endpoints.artifactQuestion(id, number));
+}
+
+export function answerArtifactQuestion(
+  id: string,
+  number: number,
+  payload: ex.TLiveConsent,
+): Promise<ex.TLiveQuestion> {
+  return request.post(endpoints.artifactQuestion(id, number), payload);
+}
+
+/** Takes back everything the person has allowed the pages of this artifact, if they are `user`. */
+export function withdrawArtifactConsent(id: string, user: string): Promise<ex.TLiveWithdrawal> {
+  return request.deleteWithOptions(endpoints.artifactConsent(id), { data: { user } });
 }
 
 /** Null when the artifact has no public link. */
@@ -2309,6 +2518,21 @@ export function withdrawArtifactLink(id: string): Promise<{ withdrawn: boolean }
 /** Without sign-in. */
 export function getPublicArtifact(linkId: string): Promise<ex.TPublicArtifact> {
   return request.get(endpoints.publicArtifact(linkId));
+}
+
+export function getChatArtifacts(
+  conversationId: string,
+  targetMessageId?: string,
+): Promise<ex.TChatArtifacts> {
+  return request.get(endpoints.chatArtifacts(conversationId, targetMessageId));
+}
+
+export function getSharedArtifact(
+  shareId: string,
+  artifactId: string,
+  version: number,
+): Promise<ex.TPublicArtifact> {
+  return request.get(endpoints.sharedArtifact(shareId, artifactId, version));
 }
 
 export function listArtifactVersions(
@@ -2376,6 +2600,12 @@ export function uploadSkillFile(skillId: string, formData: FormData): Promise<sk
  * archive, creates the skill from SKILL.md, and persists all additional files.
  * Single HTTP request — no client-side zip processing needed.
  */
+export function importGitHubSkill(
+  input: sk.GitHubSkillSource,
+): Promise<sk.TSkill | sk.GitHubSkillChoices> {
+  return request.post(endpoints.importGitHubSkill(), input);
+}
+
 export function importSkill(formData: FormData): Promise<sk.TSkill> {
   return request.postMultiPart(endpoints.importSkill(), formData);
 }

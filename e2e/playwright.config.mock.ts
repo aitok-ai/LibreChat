@@ -189,9 +189,11 @@ const vanillaOverrides = {
   ALLOW_PASSWORD_RESET: 'true',
   PASSKEY_RP_ID: 'localhost',
   PASSKEY_ORIGINS: passkeyOrigin,
-  /** Every project reruns the reset and passkey sign-in scenarios from one IP, and each
-   *  login page load spends a passkey request on autofill; the defaults allow 2 and 20. */
+  /** Every project reruns the reset, verification and passkey sign-in scenarios from one IP,
+   *  and each login page load spends a passkey request on autofill; the defaults allow 2, 2
+   *  and 20. */
   RESET_PASSWORD_MAX: '100',
+  VERIFY_EMAIL_SUBMISSION_MAX: '100',
   PASSKEY_MAX: '500',
   OPENAI_API_KEY: 'user_provided',
   OPENID_CLIENT_ID: '',
@@ -293,6 +295,7 @@ function writeRuntimeMockConfig() {
   const template = fs.readFileSync(configTemplatePath, 'utf8');
   // Keep this URL out of the other substitutions when the override uses another fixture's default port.
   const httpMcpPlaceholder = '__E2E_HTTP_MCP_URL__';
+  const httpMcpAddressPlaceholder = '__E2E_HTTP_MCP_ADDRESS__';
   let config =
     process.env.E2E_MODEL_SPECS_ENFORCE === 'true'
       ? template.replace('\n  enforce: false\n', '\n  enforce: true\n')
@@ -313,6 +316,7 @@ function writeRuntimeMockConfig() {
     );
   }
   config = config.replace('http://127.0.0.1:8765/mcp', httpMcpPlaceholder);
+  config = config.replace('- 127.0.0.1:8765', `- ${httpMcpAddressPlaceholder}`);
   if (process.env.E2E_MCP_CONNECTION_STATUS === 'true') {
     config = config.replace(
       '  allowedDomains:\n',
@@ -495,6 +499,7 @@ function writeRuntimeMockConfig() {
   }
   config = config.replace('artifacts.localhost:3180', `artifacts.localhost:${baseUrlObject.port}`);
   config = config.replace(httpMcpPlaceholder, `http://127.0.0.1:${MCP_HTTP_PORT}/mcp`);
+  config = config.replace(httpMcpAddressPlaceholder, `127.0.0.1:${MCP_HTTP_PORT}`);
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   fs.writeFileSync(configPath, config);
   if (enableDynamicMcp) {

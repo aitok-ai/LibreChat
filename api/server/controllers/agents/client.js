@@ -1,39 +1,35 @@
 const { GraphEvents } = require('@librechat/agents');
 const { getMCPRequestContext } = require('~/server/services/MCPRequestContext');
 require('events').EventEmitter.defaultMaxListeners = 100;
-const { logger, MAX_AGENT_EVENT_ACTOR_ENCODING_LENGTH } = require('@librechat/data-schemas');
+const { logger } = require('@librechat/data-schemas');
 const { getBufferString, HumanMessage } = require('@librechat/agents/langchain/messages');
 const {
-  createRun,
   isEnabled,
   settleOutputTruncation,
   checkAccess,
-  buildRunToolSet,
   logToolError,
-  sanitizeTitle,
   payloadParser,
   createSafeUser,
   createSafeAgent,
   initializeAgent,
-  resolveConfigHeaders,
   resolveRequestTenantId,
   countTokens,
   getBalanceConfig,
-  prepareTitleClientOptions,
-  getProviderConfig,
-  resolveTitleConfig,
-  formatMemoryContext,
   createCachedTokenCounter,
-  applyContextToAgent,
+  normalizeAdditionalInstructions,
   prefetchMCPConfig,
   createMCPConfigResolver,
   isMemoryAgentEnabled,
+  resolveMemoryAgent,
+  loadRequestMemories,
   usageDeps,
   recordCollectedUsage,
   collectedUsageParams,
   detachedUsageDeps,
   detachedUsageParams,
   recordTurnFallbackUsage,
+  recordResumedFallbackUsage,
+  countSeededParts,
   createSubagentUsageEmitter,
   turnUsage,
   resolveRunUsageContext,
@@ -43,7 +39,6 @@ const {
   createScheduledMCPPolicyRecorder,
   getAgentPromptTokenEstimate,
   createDetachedSubagentUsageRecorder,
-  createUsageCollector,
   sendEvent,
   computeUsageCostUSD,
   aggregateEmittedUsage,
@@ -76,6 +71,7 @@ const {
   hasDurableAgentInterruptCheckpoint,
   isHITLEnabled,
   resolveToolApprovalPolicy,
+  resolveTurnToolApproval,
   resolveChatSkillLearning,
   buildToolApprovalHooks,
   buildToolApprovalExecutionConfig,
@@ -159,20 +155,31 @@ const {
   getLatestEventActorSummary,
   createAgentEventActorSummary,
   normalizeAgentEventActorSummary,
+  createChatContext,
+  prepareLateChatAgents,
+  createMemoryReader,
+  collectLoadedAgents,
+  createResumeContext,
   getRequestMemories,
   getMemoryAgentId,
+  getMemoryAgentInstructions,
   createMemoryProcessor,
   selectMemoryWindow,
-  agentHasInlineMemoryTools,
+  runsMemoryStep,
+  readMemorySnapshots,
   loadAgent: loadAgentFn,
   createMultiAgentMapper,
+  createHistoryRowMapping,
+  getReasoningReplayFormatOptions,
   filterMalformedContentParts,
   countFormattedMessageTokens,
   createHistoryPrompt,
   hydrateMissingIndexTokenCounts,
-  injectSkillPrimes,
+  formatTranscript,
+  resolveTurnContext,
+  applyTurnContextToAgents,
+  skillPrimeBody,
   buildAgentEventActorSkillMessages,
-  collectFreshSkillPrimeNames,
   isSkillPrimeMessage,
   collectFileIds,
   dedupeDocumentNames,
@@ -194,18 +201,13 @@ const {
   buildTurnScopedAttachmentMap,
   assertTurnScopeLimits,
   captureAgentTurnScope,
-  getTurnScopeEndpoint,
   resolveScopedTurnAttachments,
-  buildAgentContextAttachmentsByAgentId,
   buildSkillPrimeContentParts,
   buildInitialToolSessions,
-  hasUrlContextTool,
-  hasYouTubeVideoParts,
-  appendYouTubeVideoParts,
+  addYouTubeVideos,
   resolveGoogleVideoError,
   getUserFacingRequestError,
   hasGenerationContentProtection,
-  resolveYouTubeInjectionConfig,
   decrementPendingRequest,
   maybePrewarmCodeSandbox,
   assertModelBoundContent,
@@ -237,11 +239,17 @@ const {
   createCompactionSemanticIndexProjection,
   restoreCompactionSemanticIndexSnapshot,
   MAX_AGENT_CONTEXT_SKILLS,
-  isAgentFadingTier,
-  isCurrentAgentFadingTier,
-  isAgentFadingTierEntries,
-  resolveRunContextMeta,
-  resolveRunFadingTiers,
+  normalizeContextMeta,
+  isA2ATurn,
+  canLabelTurn,
+  readHeldCredits,
+  resolveA2ATitle,
+  generateRunTitle,
+  settleA2AAnswer,
+  getA2ARunContext,
+  createA2ARunOptions,
+  resolveRunSeeds: resolveContextSeeds,
+  captureRunContextMeta: captureContextMeta,
   createContextMetaPublisher,
   selectRunContextMetaToPublish,
   resolveToolRoleGrants,
@@ -268,8 +276,6 @@ const {
 const {
   Run,
   Callback,
-  Providers,
-  TitleMethod,
   formatAgentMessages,
   createMetadataAggregator,
 } = require('@librechat/agents');
@@ -285,7 +291,6 @@ const {
   EModelEndpoint,
   PermissionTypes,
   AgentCapabilities,
-  hasActivePiiPatterns,
   isAgentsEndpoint,
   isEphemeralAgentId,
   removeNullishValues,
@@ -301,7 +306,7 @@ const { resolveConfigServers, getAccessibleMcpServerNames } = require('~/server/
 const { getMCPServerTools } = require('~/server/services/Config');
 const { getAccessibleMCPServers } = require('~/server/services/MCP');
 const BaseClient = require('~/app/clients/BaseClient');
-const { getMCPManager } = require('~/config');
+const { getMCPManager, getMCPServersRegistry } = require('~/config');
 const db = require('~/models');
 
 const loadAgent = (params) =>
@@ -313,43 +318,6 @@ const loadAgent = (params) =>
 
 const MEMORY_INPUT_CHARS_PER_TOKEN = 8;
 
-function normalizeEventActorContextMeta(contextMeta) {
-  if (contextMeta == null) {
-    return undefined;
-  }
-  const { calibrationRatio, encoding, fading, fadingTiers } = contextMeta;
-  if (
-    !Number.isFinite(calibrationRatio) ||
-    calibrationRatio < 0.5 ||
-    calibrationRatio > 5 ||
-    (encoding != null &&
-      (typeof encoding !== 'string' ||
-        encoding.length === 0 ||
-        encoding.length > MAX_AGENT_EVENT_ACTOR_ENCODING_LENGTH))
-  ) {
-    throw new RangeError('Event actor context calibration is invalid');
-  }
-  if (fading != null && !isAgentFadingTier(fading)) {
-    throw new RangeError('Event actor context fading tier is invalid');
-  }
-  if (fadingTiers != null && !isAgentFadingTierEntries(fadingTiers)) {
-    throw new RangeError('Event actor context fading tiers are invalid');
-  }
-  return {
-    calibrationRatio,
-    ...(encoding == null ? {} : { encoding }),
-    ...(fading == null ? {} : { fading }),
-    ...(fadingTiers == null ? {} : { fadingTiers }),
-  };
-}
-
-/**
- * Seeds for a new run from the previous run's contextMeta: the calibration
- * ratio when the tokenizer encoding still matches, and the fading tiers, which
- * are character-based and so seed regardless of encoding. The default agent's
- * tier and the per-agent map are both passed; the SDK restores each agent from
- * its own entry and falls back to the default tier for the first agent.
- */
 /**
  * Request values `langfuse.trace.conversationMetadataFields` may export.
  * The model label rides the trace-only `options.traceContext`: the
@@ -368,46 +336,24 @@ function buildTraceContext(options) {
   };
 }
 
-function resolveRunSeeds(client) {
-  const prevMeta = client.contextMeta;
-  if (prevMeta == null) {
-    return {};
-  }
-  const currentEncoding = client.getEncoding();
-  const encodingMatch = prevMeta.encoding === currentEncoding;
-  const calibrationRatio =
-    encodingMatch && prevMeta.calibrationRatio > 0 ? prevMeta.calibrationRatio : undefined;
-  const fadingTier = isCurrentAgentFadingTier(prevMeta.fading) ? prevMeta.fading : undefined;
-  const fadingTiers = resolveRunFadingTiers(prevMeta.fadingTiers);
-  logger.debug(
-    `[AgentClient] contextMeta from parent: ratio=${prevMeta.calibrationRatio}, encoding=${prevMeta.encoding}, current=${currentEncoding}, seeded=${calibrationRatio ?? 'none'}, fading=${fadingTier ? `${fadingTier.budgetTokens}/${fadingTier.masked}` : 'none'}, agents=${fadingTiers ? Object.keys(fadingTiers).length : 0}`,
-  );
-  return { calibrationRatio, fadingTier, fadingTiers };
-}
+const resolveRunSeeds = (client) =>
+  resolveContextSeeds(client.contextMeta, () => client.getEncoding());
 
 /**
- * Captures the compact context state of a run for persistence on the response
- * message: calibration plus the latched fading tiers, never message content.
- * Called from `finally`, so values survive an abort. The tier getters are
- * optional so SDK versions without them persist calibration alone, and they
- * already return only tiers that carry information; the encoding is only
- * resolved when there is something to persist.
+ * The compact context state of a run, for its response message: never message content. Called from
+ * `finally`, so values survive an abort.
  */
-function captureRunContextMeta(client) {
-  const run = client.run;
-  /** `Run` refreshes its own getters only after `processStream` settles, so a
-   * capture taken mid-run (a HITL pause, a Stop) reads the live graph state. */
-  const graph = run?.Graph;
-  const source = graph ?? run;
-  return resolveRunContextMeta({
-    calibrationRatio: source?.getCalibrationRatio?.() ?? 0,
-    fadingTier: source?.getFadingTier?.(),
-    fadingTiers: source?.getFadingTiers?.(),
+const captureRunContextMeta = (client) =>
+  captureContextMeta(client.run, {
+    a2a: getA2ARunContext(client.run),
     getEncoding: () => client.getEncoding(),
   });
-}
 
 class AgentClient extends BaseClient {
+  isUnbilled() {
+    return isA2ATurn(this.options);
+  }
+
   getModelBoundAttachmentsForEndpoint(attachments) {
     return filterFilesByEndpointRuntimeConfig(this.options.req.config, {
       files: (attachments ?? []).filter(isModelBoundAttachmentFile),
@@ -726,6 +672,7 @@ class AgentClient extends BaseClient {
             recursion_limit: agent.recursion_limit,
             subagents: agent.subagents,
             memory_scope: agent.memory_scope,
+            memory_access: agent.memory_access ?? undefined,
             skills_enabled: agent.skills_enabled,
             skill_authoring_enabled: agent.skill_authoring_enabled,
             skills_scope: agent.skills_scope,
@@ -777,11 +724,15 @@ class AgentClient extends BaseClient {
    * `finally`).
    */
   finalizeSubagentContent() {
-    attachSubagentContent(this.contentParts, this.subagentAggregatorsByToolCallId, (id, err) =>
-      logger.warn(
-        `[AgentClient] Failed to attach subagent content for tool_call ${id}`,
-        getSafeErrorMetadata(err),
-      ),
+    attachSubagentContent(
+      this.contentParts,
+      this.subagentAggregatorsByToolCallId,
+      (id, err) =>
+        logger.warn(
+          `[AgentClient] Failed to attach subagent content for tool_call ${id}`,
+          getSafeErrorMetadata(err),
+        ),
+      this.pausedContent,
     );
   }
 
@@ -1459,7 +1410,7 @@ class AgentClient extends BaseClient {
    * @param {string | undefined} streamId
    */
   buildActivityLabelWiring(streamId, abortSignal) {
-    if (!streamId) {
+    if (!canLabelTurn(this.options, streamId)) {
       return undefined;
     }
     /** Per-endpoint opt-in via `activityLabel: true` in librechat.yaml,
@@ -1637,7 +1588,10 @@ class AgentClient extends BaseClient {
 
   /** Builds the independently opt-in parent activity-phase collector. */
   buildActivityPhaseWiring(streamId, abortSignal, initialSnapshot) {
-    if (!streamId || typeof Run?.prototype?.generateActivityPhaseLabel !== 'function') {
+    if (
+      !canLabelTurn(this.options, streamId) ||
+      typeof Run?.prototype?.generateActivityPhaseLabel !== 'function'
+    ) {
       return undefined;
     }
     const agentEndpoint = this.options.agent?.endpoint ?? '';
@@ -1723,7 +1677,10 @@ class AgentClient extends BaseClient {
 
   /** Builds the independently opt-in live reasoning-label controller. */
   buildReasoningLabelWiring(streamId, abortSignal, seedFromContent = false) {
-    if (!streamId || typeof Run?.prototype?.generateReasoningLabel !== 'function') {
+    if (
+      !canLabelTurn(this.options, streamId) ||
+      typeof Run?.prototype?.generateReasoningLabel !== 'function'
+    ) {
       return undefined;
     }
     const agentEndpoint = this.options.agent?.endpoint ?? '';
@@ -1829,7 +1786,10 @@ class AgentClient extends BaseClient {
           modelLabel: this.options.modelLabel,
           resendFiles: this.options.resendFiles,
           imageDetail: this.options.imageDetail,
-          maxContextTokens: this.maxContextTokens,
+          /** The limit the request asked for, never `this.maxContextTokens`: that one is worked
+           *  out for this model, and saved it would hold for every model the chat moves to. */
+          maxContextTokens:
+            this.options.req.body.endpointOption?.model_parameters?.maxContextTokens,
           codeApprovalMode,
           ...persistedCodeEnvironmentDecision,
         },
@@ -2002,7 +1962,7 @@ class AgentClient extends BaseClient {
     try {
       discoveredToolNames = normalizeAgentEventActorDiscoveredTools(state.discoveredToolNames);
       summary = normalizeAgentEventActorSummary(state.summary);
-      contextMeta = normalizeEventActorContextMeta(state.contextMeta);
+      contextMeta = normalizeContextMeta(state.contextMeta);
       compactionSemanticIndex = restoreCompactionSemanticIndexSnapshot(
         state.compactionSemanticIndex,
       );
@@ -2042,7 +2002,7 @@ class AgentClient extends BaseClient {
       ...(rootAgentContext?.alwaysApplySkillPrimes ?? []),
     ]) {
       if (typeof skill.name === 'string' && typeof skill.body === 'string') {
-        skillBodies.set(skill.name, skill.body);
+        skillBodies.set(skill.name, skillPrimeBody(skill));
       }
     }
     return {
@@ -2162,7 +2122,7 @@ class AgentClient extends BaseClient {
 
   seedContextMeta(contextMeta) {
     try {
-      this.contextMeta = normalizeEventActorContextMeta(contextMeta);
+      this.contextMeta = normalizeContextMeta(contextMeta);
     } catch (err) {
       logger.warn('[AgentClient] Ignoring malformed context meta', getSafeErrorMetadata(err));
       this.contextMeta = undefined;
@@ -2194,14 +2154,12 @@ class AgentClient extends BaseClient {
       this.contextMeta = undefined;
       this.compactionSemanticIndexSnapshot = undefined;
     }
-    /** Always pass mapMethod; getMessagesForConversation applies it only to messages with addedConvo flag */
     const orderedMessages = this.constructor.getMessagesForConversation({
       messages,
       parentMessageId,
       summary: this.shouldSummarize,
       omit: excludeAssistantPrefix,
-      mapMethod: createMultiAgentMapper(this.options.agent, this.agentConfigs),
-      mapCondition: (message) => message.addedConvo === true,
+      ...createHistoryRowMapping(createMultiAgentMapper(this.options.agent, this.agentConfigs)),
     });
     /**
      * Answers the user gave to earlier `ask_user_question` calls. Read from the
@@ -2233,7 +2191,7 @@ class AgentClient extends BaseClient {
     /** Normalize instruction fields before applying per-run context. */
     const normalizeInstructions = (agent) => {
       agent.instructions = agent.instructions?.trim() || undefined;
-      agent.additional_instructions = agent.additional_instructions?.trim() || undefined;
+      normalizeAdditionalInstructions(agent);
       return agent;
     };
 
@@ -2292,8 +2250,9 @@ class AgentClient extends BaseClient {
      * settle while request attachments are still being prepared. Awaiting the
      * original promise later still propagates either error.
      */
+    const sharedMemoryPromise = this.getSharedMemoryContext();
     const earlySharedContextPromise = Promise.all([
-      this.getSharedMemoryContext(),
+      sharedMemoryPromise,
       prefetchMCPConfig(agentsById.values(), resolveMCPConfig),
     ]);
     void earlySharedContextPromise.catch(() => {});
@@ -2466,6 +2425,28 @@ class AgentClient extends BaseClient {
     const tokenCountMap = {};
     let promptTokenTotal = 0;
     const encoding = this.getEncoding();
+    const turnContextPromise = resolveTurnContext(
+      {
+        req: this.options.req,
+        agent: this.options.agent,
+        agents: this.agentConfigs?.values(),
+        messages: orderedMessages,
+        opts,
+        reusedUserMessage: this.reusedUserMessage,
+        memories: sharedMemoryPromise,
+        resolveMCPConfig,
+        readers: {
+          getMCPManager,
+          getMCPRegistry: getMCPServersRegistry,
+        },
+        conversationId: this.conversationId,
+        continuation: this.eventActorContinuation,
+        deferCurrent: this.contextHandlers != null,
+        maxContextTokens: this.maxContextTokens,
+        db,
+      },
+      this,
+    );
     const history = createHistoryPrompt({
       req: this.options.req,
       messages: orderedMessages,
@@ -2534,27 +2515,20 @@ class AgentClient extends BaseClient {
      * the memory copy and persisted message are untouched.
      */
     const latestOrdered = orderedMessages[orderedMessages.length - 1];
-    const provider = this.options.agent?.provider;
-    if (
-      latestOrdered?.isCreatedByUser === true &&
-      (provider === Providers.GOOGLE || provider === Providers.VERTEXAI) &&
-      hasUrlContextTool(this.options.agent?.tools)
-    ) {
-      const latestFormatted = formattedMessages[formattedMessages.length - 1];
-      /** Use the resolved run model (model_parameters override) rather than the saved base model. */
-      const resolvedModel =
-        this.options.agent?.model_parameters?.model ?? this.options.agent?.model;
-      const { max, mimeType } = resolveYouTubeInjectionConfig({
-        provider,
-        model: resolvedModel,
-      });
-      latestFormatted.content = appendYouTubeVideoParts({
-        enabled: true,
-        text: latestOrdered.text,
-        content: latestFormatted.content,
-        max,
-        mimeType,
-      });
+    const latestFormatted = formattedMessages[formattedMessages.length - 1];
+    const videoContent =
+      latestOrdered?.isCreatedByUser === true
+        ? addYouTubeVideos({
+            agent: this.options.agent,
+            text: latestOrdered.text,
+            content: latestFormatted.content,
+          })
+        : undefined;
+    /** Google rejects an unusable video with a generic `INVALID_ARGUMENT` that names no cause,
+     *  so `#sendCompletion` can only attribute one by knowing this turn carried a video. */
+    this.injectedYouTubeVideo = videoContent != null;
+    if (videoContent) {
+      latestFormatted.content = videoContent;
       /** The provider-native `fileData.fileUri` parts are injected after the
        * earlier canonical-message preflight. Reinspect the exact transformed
        * user payload so strict file policy cannot be skipped by a late media
@@ -2566,9 +2540,6 @@ class AgentClient extends BaseClient {
         submittedMessages: [{ role: 'user', content: latestFormatted.content }],
         privateTextTokens: getPrivateTextInspectionTokens([latestOrdered]),
       });
-      /** Google rejects an unusable video with a generic `INVALID_ARGUMENT` that names no cause,
-       *  so `#sendCompletion` can only attribute one by knowing this turn carried a video. */
-      this.injectedYouTubeVideo = hasYouTubeVideoParts(latestFormatted.content);
     }
 
     payload = formattedMessages;
@@ -2672,12 +2643,18 @@ class AgentClient extends BaseClient {
      * user message above; only side-channel context belongs here.
      * Memory context is handled separately and applied per-agent based on config.
      */
-    const sharedRunContextParts = [];
-    const [augmentedPrompt, [memories], agentScopedContext] = await Promise.all([
+    const [augmentedPrompt, [memories], agentScopedContext, turnContext] = await Promise.all([
       this.contextHandlers?.createContext(),
       earlySharedContextPromise,
       agentScopedContextPromise,
+      turnContextPromise,
     ]);
+    promptTokens += history.complete(
+      payload,
+      indexTokenCountMap,
+      augmentedPrompt,
+      turnContext?.ledger,
+    );
 
     this.retainedAnswers = await retainedAnswersPromise;
     promptTokens = getAgentPromptTokenEstimate(
@@ -2689,62 +2666,15 @@ class AgentClient extends BaseClient {
     this.augmentedPrompt = augmentedPrompt;
     if (this.augmentedPrompt) {
       modelBoundFileContexts.add(this.augmentedPrompt);
-      sharedRunContextParts.push(this.augmentedPrompt);
     }
 
-    /** Memory context (user preferences/memories). Keyed context (with memory
-     *  keys + token metadata) is reserved for agents that can call
-     *  `delete_memory`; everyone else gets the unkeyed values only. */
-    /** Partition the loaded memories belong to (the primary agent's). */
-    const loadedMemoryAgentId = getMemoryAgentId(this.options.agent);
-    /** Resolves formatted memories for an agent's own partition. A defined
-     *  `memories` means the run-level gates (permission, opt-out, config)
-     *  passed; agents on other partitions fetch through the request-scoped
-     *  cache so repeated partitions share one query. */
-    const getAgentPartitionMemories = async (agent) => {
-      if (!memories) {
-        return undefined;
-      }
-      const agentPartition = getMemoryAgentId(agent);
-      if (agentPartition === loadedMemoryAgentId) {
-        return memories;
-      }
-      try {
-        return await getRequestMemories({
-          req,
-          userId: req.user.id + '',
-          agentId: agentPartition,
-          getFormattedMemories: db.getFormattedMemories,
-        });
-      } catch (error) {
-        logger.error('[AgentClient] Error loading partition memories', getSafeErrorMetadata(error));
-        return undefined;
-      }
-    };
-    const canonicalMemoryCache = new Map();
-    const getCanonicalAgentMemories = async (agent) => {
-      if (!hasActivePiiPatterns(req.config?.filters?.memories?.pii)) {
-        return undefined;
-      }
-      if (typeof db.getUserMemories !== 'function') {
-        throw new Error('Canonical memory inspection is unavailable');
-      }
-      const agentId = getMemoryAgentId(agent);
-      const cacheKey = agentId ?? '__shared__';
-      if (!canonicalMemoryCache.has(cacheKey)) {
-        canonicalMemoryCache.set(
-          cacheKey,
-          db.getUserMemories({
-            userId: req.user.id + '',
-            agentId,
-          }),
-        );
-      }
-      return canonicalMemoryCache.get(cacheKey);
-    };
-
-    const sharedRunContext = sharedRunContextParts.join('\n\n');
-    const memoryAgentEnabled = isMemoryAgentEnabled(this.options.req.config?.memory);
+    const readMemories = createMemoryReader({
+      req,
+      memories,
+      primary: this.options.agent,
+      getUserMemories: db.getUserMemories,
+      getFormattedMemories: db.getFormattedMemories,
+    });
 
     const configuredContextAttachments = this.options.agentContextAttachmentsByAgentId;
     const contextAttachments =
@@ -2808,86 +2738,29 @@ class AgentClient extends BaseClient {
      * NOTE: This intentionally mutates agent objects in place. The agentConfigs Map
      * holds references to config objects that will be passed to the graph runtime.
      */
-    const ephemeralAgent = this.options.req.body.ephemeralAgent;
-    const mcpManager = getMCPManager();
-
-    const prepareRuntimeAgent = async (
-      { agent, agentId },
-      scopedContext,
-      assertLateBoundContent = false,
-    ) => {
-      normalizeInstructions(agent);
-      const agentRunContextParts = [sharedRunContext];
-      const agentMemoryContexts = [];
-      const agentHasMemory = agentHasInlineMemoryTools(agent);
-      if (agentId === scope.agent.id || memoryAgentEnabled || agentHasMemory) {
-        const partitionMemories = await getAgentPartitionMemories(agent);
-        const canonicalMemories =
-          partitionMemories != null ? await getCanonicalAgentMemories(agent) : undefined;
-        if (canonicalMemories != null) {
-          for (const memory of canonicalMemories) {
-            modelBoundMemoryContexts.add(memory);
-            agentMemoryContexts.push(memory);
-          }
-        }
-        if (partitionMemories?.withoutKeys) {
-          /** Inspect the exact formatted value text that will be model-bound as
-           *  well as canonical rows. This also covers custom embedders, read
-           *  failures, and an unexpectedly empty canonical result. */
-          modelBoundMemoryContexts.add(partitionMemories.withoutKeys);
-          agentMemoryContexts.push(partitionMemories.withoutKeys);
-        }
-        const agentMemoryContext = formatMemoryContext(
-          agentHasMemory ? partitionMemories?.withKeys : partitionMemories?.withoutKeys,
-          { announceEmpty: agentHasMemory || memoryAgentEnabled },
-        );
-        if (agentMemoryContext) {
-          agentRunContextParts.push(agentMemoryContext);
-        }
-      }
-      if (scopedContext) {
-        modelBoundFileContexts.add(scopedContext);
-        agentRunContextParts.push(scopedContext);
-      }
-
-      await applyContextToAgent({
-        agent,
-        agentId,
-        logger,
-        mcpManager,
-        resolveMCPConfig,
-        user: req.user,
-        sharedRunContext: agentRunContextParts.filter(Boolean).join('\n\n'),
-        ephemeralAgent: agentId === scope.agent.id ? ephemeralAgent : undefined,
-      });
-      if (assertLateBoundContent) {
-        assertModelBoundContent({
-          onTraversalFailure: reportLocatorTraversalFailure,
-          filters: req.config?.filters,
-          legacyPii: req.config?.messageFilter?.pii,
-          agents: [agent],
-          memories: agentMemoryContexts,
-          files: scopedContext ? [scopedContext] : [],
-        });
-      }
-      return agent;
-    };
-
-    const runtimeAgentPreparations = new WeakMap();
-    const prepareRuntimeAgentOnce = (agent, scopedContext) => {
-      const existing = runtimeAgentPreparations.get(agent);
-      if (existing) {
-        return existing;
-      }
-      const pending = prepareRuntimeAgent({ agent, agentId: agent.id }, scopedContext);
-      runtimeAgentPreparations.set(agent, pending);
-      return pending;
-    };
+    const chatContext = createChatContext({
+      req,
+      readMemories,
+      resolveMCPConfig,
+      mcpManager: getMCPManager(),
+      shared: this.augmentedPrompt,
+      turnContext,
+    });
     await Promise.all(
-      allAgents.map(({ agent, agentId }) =>
-        prepareRuntimeAgentOnce(agent, agentScopedContext.get(agentId)),
-      ),
+      allAgents.map(async ({ agent, agentId }) => {
+        const files = agentScopedContext.get(agentId);
+        if (files) {
+          modelBoundFileContexts.add(files);
+        }
+        for (const memory of await chatContext.complete(agent, files)) {
+          modelBoundMemoryContexts.add(memory);
+        }
+      }),
     );
+    applyTurnContextToAgents(turnContext, {
+      memories: modelBoundMemoryContexts,
+      files: modelBoundFileContexts,
+    });
     this.modelBoundMemoryContexts = [...modelBoundMemoryContexts];
     this.modelBoundFileContexts = [...modelBoundFileContexts];
     assertModelBoundContent({
@@ -2899,109 +2772,16 @@ class AgentClient extends BaseClient {
       files: this.modelBoundFileContexts,
     });
 
-    const wrappedLazyDescriptors = new WeakSet();
-    const wrapLazyResolvers = (configs) => {
-      const pending = [...configs];
-      const visitedConfigs = new WeakSet();
-      for (let index = 0; index < pending.length; index++) {
-        const config = pending[index];
-        if (!config || visitedConfigs.has(config)) {
-          continue;
-        }
-        visitedConfigs.add(config);
-        pending.push(...(config.subagentAgentConfigs ?? []));
-        for (const graph of config.subagentGraphConfigs ?? []) {
-          pending.push(...graph.memberConfigs);
-        }
-        for (const descriptor of config.lazySubagentConfigs ?? []) {
-          pending.push(descriptor);
-          if (wrappedLazyDescriptors.has(descriptor)) {
-            continue;
-          }
-          wrappedLazyDescriptors.add(descriptor);
-          const resolve = descriptor.resolve;
-          descriptor.resolve = async (context) => {
-            const resolved = await resolve(context);
-            const resolvedAgents = [];
-            const resolvedPending = [resolved];
-            const resolvedIds = new Set();
-            for (let resolvedIndex = 0; resolvedIndex < resolvedPending.length; resolvedIndex++) {
-              const resolvedAgent = resolvedPending[resolvedIndex];
-              if (!resolvedAgent?.id || resolvedIds.has(resolvedAgent.id)) {
-                continue;
-              }
-              resolvedIds.add(resolvedAgent.id);
-              resolvedAgents.push(resolvedAgent);
-              resolvedPending.push(...(resolvedAgent.subagentAgentConfigs ?? []));
-              for (const graph of resolvedAgent.subagentGraphConfigs ?? []) {
-                resolvedPending.push(...graph.memberConfigs);
-              }
-            }
-            const unpreparedAgents = resolvedAgents.filter(
-              (agent) => !runtimeAgentPreparations.has(agent),
-            );
-            if (unpreparedAgents.length > 0) {
-              const liveSharedAttachmentFiles =
-                this.turnSharedAttachmentFiles ?? sharedAttachmentFiles;
-              const liveSharedAttachmentIds = collectFileIds(liveSharedAttachmentFiles);
-              const lateAttachmentsByAgentId =
-                buildAgentContextAttachmentsByAgentId(unpreparedAgents);
-              const lateScopedAttachmentMap = this.getFilteredScopedAttachmentMap(
-                liveSharedAttachmentIds,
-                lateAttachmentsByAgentId,
-                unpreparedAgents,
-                scope,
-              );
-              const lateAttachmentInjections = [...lateScopedAttachmentMap.values()].flat();
-              attachmentContextInjections.push(...lateAttachmentInjections);
-              attachmentTelemetryFiles.push(...lateAttachmentInjections);
-              this.assertTurnAttachmentLimits(
-                [...liveSharedAttachmentFiles, ...(this.turnAggregateOnlyAttachmentFiles ?? [])],
-                attachmentContextInjections,
-                scope,
-              );
-              const lateEndpointsByAgentId = new Map(
-                unpreparedAgents.map((agent) => [agent.id, { endpoint: agent.endpoint }]),
-              );
-              for (const [agentId, attachments] of lateScopedAttachmentMap) {
-                this.turnScopedAttachmentsByAgentId.set(agentId, attachments);
-              }
-              for (const [agentId, agentEndpoint] of lateEndpointsByAgentId) {
-                this.turnAttachmentEndpointsByAgentId.set(agentId, agentEndpoint);
-              }
-              const pending = buildAgentScopedContext({
-                agentIds: unpreparedAgents.map((agent) => agent.id),
-                attachmentsByAgentId: lateAttachmentsByAgentId,
-                sharedRunAttachmentIds: liveSharedAttachmentIds,
-                sharedAttachments: liveSharedAttachmentFiles,
-                historicalFileIds: this.turnHistoricalAttachmentIds,
-                req,
-                endpoint: getTurnScopeEndpoint(scope),
-                endpointType: scope.endpointType,
-                endpointsByAgentId: lateEndpointsByAgentId,
-                tokenCountFn: (text) => countTokens(text),
-              }).then((lateScopedContext) =>
-                Promise.all(
-                  unpreparedAgents.map((agent) =>
-                    prepareRuntimeAgent(
-                      { agent, agentId: agent.id },
-                      lateScopedContext.get(agent.id),
-                    ),
-                  ),
-                ),
-              );
-              for (const agent of unpreparedAgents) {
-                runtimeAgentPreparations.set(agent, pending);
-              }
-            }
-            await Promise.all(resolvedAgents.map((agent) => runtimeAgentPreparations.get(agent)));
-            wrapLazyResolvers(resolvedAgents);
-            return resolved;
-          };
-        }
-      }
-    };
-    wrapLazyResolvers([this.options.agent, ...(this.agentConfigs?.values() ?? [])]);
+    prepareLateChatAgents(this, [this.options.agent, ...(this.agentConfigs?.values() ?? [])], {
+      scope,
+      admit: chatContext.admit,
+      collect: collectLoadedAgents,
+      prepared: allAgents.map(({ agent }) => agent),
+      sharedFiles: sharedAttachmentFiles,
+      scopedFiles: attachmentContextInjections,
+      telemetryFiles: attachmentTelemetryFiles,
+      buildScopedContext: buildAgentScopedContext,
+    });
 
     logAgentMemorySnapshot('after_context_assembly', this.attachmentMemoryContext);
     return result;
@@ -3067,22 +2847,15 @@ class AgentClient extends BaseClient {
     const memoryAgentId = getMemoryAgentId(this.options.agent);
     this.processMemory = undefined;
 
-    if (!isMemoryAgentEnabled(memoryConfig)) {
-      try {
-        const { withKeys, withoutKeys } = await getRequestMemories({
-          req: this.options.req,
-          userId,
-          agentId: memoryAgentId,
-          getFormattedMemories: db.getFormattedMemories,
-        });
-        return { withKeys, withoutKeys };
-      } catch (error) {
-        logger.error(
-          '[api/server/controllers/agents/client.js #useMemory] Error loading memories',
-          getSafeErrorMetadata(error),
-        );
-        return;
-      }
+    const memoryParams = {
+      req: this.options.req,
+      userId,
+      agentId: memoryAgentId,
+      getFormattedMemories: db.getFormattedMemories,
+    };
+
+    if (!runsMemoryStep(this.options.req, this.options.agent)) {
+      return loadRequestMemories(memoryParams);
     }
 
     /** @type {Agent} */
@@ -3137,7 +2910,7 @@ class AgentClient extends BaseClient {
           context: 'memoryAgent',
         })
       : null;
-    const agent = await initializeAgent(
+    const initializing = initializeAgent(
       {
         req: this.options.req,
         res: this.options.res,
@@ -3178,12 +2951,9 @@ class AgentClient extends BaseClient {
       },
     );
 
+    const { agent, memories } = await resolveMemoryAgent(initializing, memoryParams);
     if (!agent) {
-      logger.warn(
-        '[api/server/controllers/agents/client.js #useMemory] No agent found for memory',
-        memoryConfig,
-      );
-      return;
+      return memories;
     }
 
     const llmConfig = Object.assign(
@@ -3197,7 +2967,7 @@ class AgentClient extends BaseClient {
     /** @type {import('@librechat/api').MemoryConfig} */
     const config = {
       validKeys: memoryConfig.validKeys,
-      instructions: agent.instructions,
+      instructions: getMemoryAgentInstructions(agent),
       llmConfig,
       tokenLimit: memoryConfig.tokenLimit,
     };
@@ -3262,39 +3032,13 @@ class AgentClient extends BaseClient {
    * @returns {Promise<Array<{scope: string, withKeys?: string, withoutKeys?: string}>>}
    */
   async getEventActorMemorySnapshots(agents) {
-    const primary = await this.getSharedMemoryContext();
-    if (!primary) {
-      return [];
-    }
-    const userId = this.options.req.user.id + '';
-    const primaryScope = getMemoryAgentId(this.options.agent);
-    const scopes = new Map([[primaryScope ?? '', primary]]);
-    await Promise.all(
-      agents.map(async (agent) => {
-        if (agent !== this.options.agent && !agentHasInlineMemoryTools(agent)) {
-          return;
-        }
-        const agentId = getMemoryAgentId(agent);
-        const scope = agentId ?? '';
-        if (scopes.has(scope)) {
-          return;
-        }
-        const snapshot = await getRequestMemories({
-          req: this.options.req,
-          userId,
-          agentId,
-          getFormattedMemories: db.getFormattedMemories,
-        });
-        scopes.set(scope, snapshot);
-      }),
-    );
-    return [...scopes]
-      .map(([scope, snapshot]) => ({
-        scope: scope || 'shared',
-        ...(snapshot.withKeys ? { withKeys: snapshot.withKeys } : {}),
-        ...(snapshot.withoutKeys ? { withoutKeys: snapshot.withoutKeys } : {}),
-      }))
-      .sort((left, right) => left.scope.localeCompare(right.scope));
+    return readMemorySnapshots({
+      agents,
+      req: this.options.req,
+      primary: this.options.agent,
+      memories: await this.getSharedMemoryContext(),
+      getFormattedMemories: db.getFormattedMemories,
+    });
   }
 
   /**
@@ -3332,9 +3076,10 @@ class AgentClient extends BaseClient {
 
   /**
    * @param {BaseMessage[]} messages
+   * @param {import('@librechat/api').TurnToolApproval} [approval]
    * @returns {Promise<void | (TAttachment | null)[]>}
    */
-  async runMemory(messages) {
+  async runMemory(messages, approval) {
     try {
       await requirePrivateTextAdmission(this.options.req, this.abortController?.signal);
       if (this.processMemory == null) {
@@ -3398,6 +3143,7 @@ class AgentClient extends BaseClient {
         filteredMessages,
         getPrivateTextInspectionTokens(this.modelBoundStoredMessages ?? []),
         this.abortController?.signal,
+        approval,
       );
     } catch (error) {
       logger.error('Memory Agent failed to process memory', getSafeErrorMetadata(error));
@@ -3444,6 +3190,7 @@ class AgentClient extends BaseClient {
      *   thoughtSignatures?: import('@librechat/api').GoogleThoughtSignatures,
      *   contextUsage?: import('librechat-data-provider').TContextUsageEvent,
      *   usage?: import('librechat-data-provider').TResponseUsage,
+     *   promptCacheReset?: string[],
      * }} */
     const metadata = {};
     const signatures = this.collectedThoughtSignatures;
@@ -3511,6 +3258,7 @@ class AgentClient extends BaseClient {
     if (usage) {
       metadata.usage = usage;
     }
+    Object.assign(metadata, this.turnContextMetadata);
     return Object.keys(metadata).length > 0 ? metadata : undefined;
   }
 
@@ -3788,6 +3536,7 @@ class AgentClient extends BaseClient {
       ...(staged.discoveredTools.length > 0 ? { discoveredTools: staged.discoveredTools } : {}),
       authoredSkills: staged.authoredSkills,
       invokedSkills: staged.invokedSkills,
+      turnContextPin: staged.turnContextPin,
       ...(staged.activityPhaseSnapshot == null
         ? {}
         : { activityPhaseSnapshot: staged.activityPhaseSnapshot }),
@@ -3858,7 +3607,7 @@ class AgentClient extends BaseClient {
     if (!this.pendingRequestReleased) {
       try {
         if (!isConcurrencyExempt(this.options.req)) {
-          await decrementPendingRequest(this.options.req?.user?.id);
+          await decrementPendingRequest(this.options.req);
         }
         this.pendingRequestReleased = true;
       } catch (err) {
@@ -4053,6 +3802,7 @@ class AgentClient extends BaseClient {
         // reload/cross-replica resume can't reconstruct the ephemeral config client-side,
         // so the server restores it and rebuilds the same graph (and the fingerprint matches).
         resumeContext,
+        heldCredits: readHeldCredits(this.options),
         codeExecutionBinding,
         toolApprovalAliases: collectAllowAlwaysAliases(interruptPayload, getRunMCPToolAliases(run)),
       },
@@ -4095,6 +3845,7 @@ class AgentClient extends BaseClient {
         this.options.eventHandlers?.[GraphEvents.ON_TOOL_EXECUTE],
       ),
       invokedSkills: this.invokedSkillNames,
+      turnContextPin: this.turnContextPin,
       activityPhaseSnapshot: this.activityPhaseWiring?.snapshot?.(),
       compactionSemanticIndex: createCompactionSemanticIndexProjection(
         this.compactionSemanticIndexSnapshot,
@@ -4118,7 +3869,7 @@ class AgentClient extends BaseClient {
     await this.publishRunContextMeta?.();
     /** @type {Partial<GraphRunnableConfig>} */
     let config;
-    /** @type {ReturnType<createRun>} */
+    /** @type {import('@librechat/api').RunLoop['run']} */
     let run;
     /** @type {Promise<(TAttachment | null)[] | undefined>} */
     let memoryPromise;
@@ -4244,6 +3995,9 @@ class AgentClient extends BaseClient {
       const pause = await resolveRunPause({
         req: this.options.req,
         canPause: runCanPause,
+        agents: topLevelAgents,
+        usesCheckpointer: runUsesCheckpointer,
+        askUserQuestionAdminDisabled,
         sharedStore: GenerationJobManager.isRedis,
         getCheckpointer: () => getAgentCheckpointer(agentsEConfig?.checkpointer),
         conversationId: this.conversationId,
@@ -4317,12 +4071,6 @@ class AgentClient extends BaseClient {
         version: 'v2',
       };
 
-      const toolSet = buildRunToolSet(
-        this.options.agent,
-        this.agentConfigs?.values(),
-        this.options.subagentTasks == null ? undefined : [Constants.CHECK_BACKGROUND_TASK],
-        payload,
-      );
       const tokenCounter = withRetainedAnswerTokenCounter(
         await createCachedTokenCounter(this.getEncoding(), agentsEConfig?.tokenCountCache),
         this.getEncoding(),
@@ -4360,29 +4108,10 @@ class AgentClient extends BaseClient {
         this.options.agent,
         ...(this.agentConfigs ? Array.from(this.agentConfigs.values()) : []),
       ]);
-      /**
-       * Skills primed fresh this turn — manual ($ popover) and always-apply
-       * (frontmatter). `injectSkillPrimes` (below) splices their SKILL.md
-       * bodies in, so `formatAgentMessages` must NOT also reconstruct the
-       * same names from a historical `skill` tool_call — otherwise the body
-       * lands twice and a prompt-cache marker can pin to the duplicated
-       * synthetic prefix. Names NOT primed this turn still reconstruct from
-       * history, preserving sticky manual re-priming across turns.
-       */
       /** A compaction summarizes what was already said. No user turn was
        *  submitted, so it primes no skills into the transcript it is about
        *  to summarize and runs no memory pass over it. */
       const isCompactionTurn = this.isCompactionTurn();
-      const manualSkillPrimes = isCompactionTurn
-        ? undefined
-        : this.options.agent?.manualSkillPrimes;
-      const alwaysApplySkillPrimes = isCompactionTurn
-        ? undefined
-        : this.options.agent?.alwaysApplySkillPrimes;
-      const freshSkillPrimeNames = collectFreshSkillPrimeNames({
-        manualSkillPrimes,
-        alwaysApplySkillPrimes,
-      });
       const useLegacyContent = this.options.agent?.useLegacyContent === true;
       const reachableAgents = collectReachableAgents([
         this.options.agent,
@@ -4391,7 +4120,6 @@ class AgentClient extends BaseClient {
       const messageFormatOptions = {
         ...getGoogleHistoryFormatOptions(reachableAgents),
         ...(needsReasoningContentFormat ? { preserveReasoningContent: true } : {}),
-        ...(freshSkillPrimeNames.size > 0 ? { skipSkillBodyNames: freshSkillPrimeNames } : {}),
         ...(useLegacyContent ? { legacyContent: true } : {}),
       };
       const semanticIntentToolNames = new Set();
@@ -4407,10 +4135,9 @@ class AgentClient extends BaseClient {
       for (const toolName of semanticIntentBlockedToolNames) {
         semanticIntentToolNames.delete(toolName);
       }
-      const hasMessageFormatOptions =
-        needsReasoningContentFormat || freshSkillPrimeNames.size > 0 || useLegacyContent;
       const formatOptions = {
         ...messageFormatOptions,
+        ...getReasoningReplayFormatOptions(this.options.req?.config, this.options.agent),
         compactionSemanticIndex: {
           ...(this.eventActorContinuation === 'warm' && this.compactionSemanticIndexSnapshot != null
             ? { baseSnapshot: this.compactionSemanticIndexSnapshot }
@@ -4422,24 +4149,41 @@ class AgentClient extends BaseClient {
        *  `buildMessages` drops them from each prompt copy before counting it,
        *  so the formatter's summary scan cannot take a failed round's prefix as
        *  the history boundary and every count describes what is sent. */
-      let {
-        messages: initialMessages,
-        indexTokenCountMap,
+      const transcript = formatTranscript({
+        rows: payload,
+        primary: this.options.agent,
+        others: this.agentConfigs?.values(),
+        hostTools:
+          this.options.subagentTasks == null ? undefined : [Constants.CHECK_BACKGROUND_TASK],
+        skillAgents: reachableAgents,
+        addSkills: !isCompactionTurn,
+        format: ({ tools, fresh }) => {
+          const formatted = formatAgentMessages(
+            payload,
+            this.indexTokenCountMap,
+            tools,
+            skillPrimeResult?.skills,
+            fresh.size > 0 ? { ...formatOptions, skipSkillBodyNames: fresh } : formatOptions,
+          );
+          restoreGoogleThoughtSignatures(
+            formatted.messages,
+            this.modelBoundStoredMessages ?? [],
+            reachableAgents,
+          );
+          return formatted;
+        },
+        onSkillPrimed: this.options.onSkillPrimed,
+        logger,
+        label: 'AgentClient',
+      });
+      const { tools: toolSet, fresh: freshSkillPrimeNames, primed } = transcript;
+      const {
         summary: initialSummary,
         boundaryTokenAdjustment,
         compactionSemanticIndexSnapshot,
-      } = formatAgentMessages(
-        payload,
-        this.indexTokenCountMap,
-        toolSet,
-        skillPrimeResult?.skills,
-        formatOptions,
-      );
-      restoreGoogleThoughtSignatures(
-        initialMessages,
-        this.modelBoundStoredMessages ?? [],
-        reachableAgents,
-      );
+      } = transcript.formatted;
+      let { messages: initialMessages } = transcript.formatted;
+      let { indexTokenCountMap } = transcript;
       if (this.eventActorContinuation !== 'warm') {
         this.eventActorSummary = initialSummary;
       }
@@ -4455,47 +4199,12 @@ class AgentClient extends BaseClient {
         );
       }
 
-      /**
-       * Skill priming — both manual ($ popover) and always-apply (frontmatter).
-       *
-       * Splice + index-shift logic lives in `injectSkillPrimes`
-       * (packages/api/src/agents/skills.ts) so the delicate position math
-       * can be unit-tested in TS without standing up AgentClient. The
-       * resolver enforces a combined ceiling (manual-first, always-apply
-       * truncated first when over cap) before reaching here; the splice
-       * re-applies the cap as defense-in-depth. Runs for both single-
-       * agent and multi-agent runs; how primes interact with handoff /
-       * added-convo agents' per-agent state is an agents-SDK concern,
-       * not this layer's to gate.
-       *
-       * `manualSkillPrimes` / `alwaysApplySkillPrimes` are resolved above
-       * (used to build `freshSkillPrimeNames` for dedupe against historical
-       * skill reconstruction).
-       */
-      if (
-        (manualSkillPrimes && manualSkillPrimes.length > 0) ||
-        (alwaysApplySkillPrimes && alwaysApplySkillPrimes.length > 0)
-      ) {
-        const primeResult = injectSkillPrimes({
-          onSkillPrimed: this.options.onSkillPrimed,
-          initialMessages,
-          indexTokenCountMap,
-          manualSkillPrimes,
-          alwaysApplySkillPrimes,
-          agents: reachableAgents,
-        });
-        indexTokenCountMap = primeResult.indexTokenCountMap;
-        if (primeResult.inserted > 0) {
-          logger.debug(
-            `[AgentClient] Primed ${primeResult.inserted} skill(s) at message index ${primeResult.insertIdx} ` +
-              `(${manualSkillPrimes?.length ?? 0} manual, ${alwaysApplySkillPrimes?.length ?? 0} always-apply)`,
-          );
-        }
-        if (primeResult.alwaysApplyDropped > 0) {
-          logger.warn(
-            `[AgentClient] Dropped ${primeResult.alwaysApplyDropped} always-apply prime(s) to stay within MAX_PRIMED_SKILLS_PER_TURN.`,
-          );
-        }
+      if (primed?.inserted > 0) {
+        const { manualSkillPrimes, alwaysApplySkillPrimes } = this.options.agent;
+        logger.debug(
+          `[AgentClient] Primed ${primed.inserted} skill(s) at message index ${primed.insertIdx} ` +
+            `(${manualSkillPrimes?.length ?? 0} manual, ${alwaysApplySkillPrimes?.length ?? 0} always-apply)`,
+        );
       }
 
       assertModelBoundContent({
@@ -4503,7 +4212,7 @@ class AgentClient extends BaseClient {
         filters: appConfig?.filters,
         legacyPii: appConfig?.messageFilter?.pii,
         agents: reachableAgents,
-        skills: [...(manualSkillPrimes ?? []), ...(alwaysApplySkillPrimes ?? [])],
+        skills: transcript.skills,
         memories: this.modelBoundMemoryContexts,
         files: this.modelBoundFileContexts,
       });
@@ -4540,7 +4249,9 @@ class AgentClient extends BaseClient {
               undefined,
               toolSet,
               skillPrimeResult?.skills,
-              hasMessageFormatOptions ? messageFormatOptions : undefined,
+              needsReasoningContentFormat || useLegacyContent || freshSkillPrimeNames.size > 0
+                ? { ...messageFormatOptions, skipSkillBodyNames: freshSkillPrimeNames }
+                : undefined,
             ).messages
           : memorySourceMessages;
 
@@ -4566,9 +4277,17 @@ class AgentClient extends BaseClient {
         );
         config = withPrivateTextAdmissionConfig(config, initialModelBoundAdmission);
 
-        if (this.processMemory && !isCompactionTurn) {
+        if (this.processMemory && !isCompactionTurn && !isA2ATurn(this.options)) {
           memoryPromise = runSessionAssistantSideEffect(sessionSpend, appConfig, () =>
-            this.runMemory(memoryMessages),
+            this.runMemory(
+              memoryMessages,
+              resolveTurnToolApproval({
+                policy: effectiveToolApprovalPolicy,
+                hooks: resolvedToolApprovalHooks,
+                plugins: getPluginHookSource(),
+                agents: topLevelAgents,
+              }),
+            ),
           );
         }
 
@@ -4588,7 +4307,7 @@ class AgentClient extends BaseClient {
         // Start the prune alongside graph construction. The all-settled barrier
         // below still guarantees it completes before the graph is exposed or run.
         const shouldPruneCheckpoint =
-          streamId && this.eventActorInvocationId == null && runUsesCheckpointer && pause.prunes;
+          streamId && this.eventActorInvocationId == null && pause.prunes;
         let checkpointPrunePromise = Promise.resolve();
         if (shouldPruneCheckpoint && this.checkpointNamespace !== '') {
           checkpointPrunePromise = deleteAgentCheckpoint(
@@ -4648,6 +4367,11 @@ class AgentClient extends BaseClient {
           onSkillPrimed: this.options.onSkillPrimed,
           sdkModelHost: this.options.req?.app?.locals?.sdkModelHost,
           sdkFiles: this.options.sdkFiles,
+          ...createA2ARunOptions(this.options, {
+            rows: this.branchRows,
+            contextMeta: this.contextMeta,
+            onContext: () => void this.publishRunContextMeta({ live: true }),
+          }),
           grantExecution: runGrant,
           recordGrantDenial: createScheduledMCPPolicyRecorder(
             scheduleExecution(getMCPRequestContext(this.options.req)),
@@ -4892,6 +4616,7 @@ class AgentClient extends BaseClient {
         continued: this.options.req?.body?.isContinued === true,
         run,
       });
+      settleA2AAnswer(run, this.contentParts);
       completionContent = contentBeforeReshape;
     } catch (err) {
       if (
@@ -5073,6 +4798,7 @@ class AgentClient extends BaseClient {
    * @param {Array} [params.seedContent] - content aggregated before the pause
    * @param {Array<import('@librechat/agents').RunStep>} [params.runSteps] - run steps emitted before the pause
    * @param {string[]} [params.invokedSkills] - skills the branch had invoked before the paused turn
+   * @param {import('@librechat/api').TurnContextPin} [params.turnContextPin] - the paused turn's context anchor
    * @param {import('@librechat/api').ActivityPhaseSnapshot} [params.activityPhaseSnapshot]
    * @param {import('@librechat/data-schemas').ICompactionSemanticIndexProjection} [params.compactionSemanticIndex]
    * @param {Array} [params.storedMessages] - persisted user messages restored for the resume
@@ -5092,6 +4818,7 @@ class AgentClient extends BaseClient {
     discoveredToolNames,
     authoredSkills,
     invokedSkills,
+    turnContextPin,
     activityPhaseSnapshot,
     compactionSemanticIndex,
     followsCodeApprovalMode = false,
@@ -5102,12 +4829,13 @@ class AgentClient extends BaseClient {
     );
     /** Carried into a re-pause, so a later resume still primes the branch's earlier skills. */
     this.invokedSkillNames = invokedSkills;
+    this.turnContextPin = turnContextPin;
     /** The seeded state is on the job before the run is rebuilt, so a Stop
      * during rebuild still persists it onto the stopped response. */
     await this.publishRunContextMeta?.();
     /** @type {Partial<GraphRunnableConfig>} */
     let config;
-    /** @type {ReturnType<createRun>} */
+    /** @type {import('@librechat/api').RunLoop['run']} */
     let run;
     const appConfig = this.options.req.config;
     const terminalRunError = createTerminalRunErrorObserver({
@@ -5120,6 +4848,8 @@ class AgentClient extends BaseClient {
     });
     const balanceConfig = getBalanceConfig(appConfig);
     const transactionsConfig = getTransactionsConfig(appConfig);
+    /** Leading content parts from before the pause, which the paused run was charged for. */
+    this.seededParts = 0;
     try {
       if (!abortController) {
         abortController = new AbortController();
@@ -5127,14 +4857,6 @@ class AgentClient extends BaseClient {
 
       /** @type {AppConfig['endpoints']['agents']} */
       const agentsEConfig = appConfig.endpoints?.[EModelEndpoint.agents];
-      const resolvedToolApprovalHooks = isHITLEnabled(agentsEConfig?.toolApproval)
-        ? buildToolApprovalHooks({
-            userId: this.options.req?.user?.id,
-            conversationId: this.conversationId,
-            tenantId: resolveRequestTenantId(this.options.req ?? {}),
-            appConfig,
-          })
-        : undefined;
 
       BaseClient.prototype.setModelBoundStoredMessages.call(
         this,
@@ -5183,6 +4905,8 @@ class AgentClient extends BaseClient {
       // (Redis aggregates across the pause via its append log; this covers in-memory).
       if (Array.isArray(seedContent) && seedContent.length > 0) {
         this.contentParts.push(...seedContent);
+        this.seededParts = this.contentParts.length;
+        this.pausedContent = seedContent;
       }
 
       const tokenCounter = withRetainedAnswerTokenCounter(
@@ -5250,11 +4974,15 @@ class AgentClient extends BaseClient {
         ...resumeContentProjection.resolvedFiles,
       ];
       const checkpointFileIds = collectFileIds(resumeContentProjection.checkpointFiles);
+      const modelBoundRequestFiles = AgentClient.prototype.getModelBoundAttachmentsForEndpoint.call(
+        this,
+        requestFiles,
+      );
       const resumeSharedFiles = [
         ...resumeContentProjection.checkpointFiles.filter(isModelBoundAttachmentFile),
-        ...AgentClient.prototype.getModelBoundAttachmentsForEndpoint
-          .call(this, requestFiles)
-          .filter((file) => !file?.file_id || !checkpointFileIds.has(file.file_id)),
+        ...modelBoundRequestFiles.filter(
+          (file) => !file?.file_id || !checkpointFileIds.has(file.file_id),
+        ),
       ];
       this.turnSteerAttachmentHistory = undefined;
       this.turnHistoricalAttachmentIds = collectTurnHistoricalIds({
@@ -5274,11 +5002,38 @@ class AgentClient extends BaseClient {
             },
           ]),
       );
-      const resumeMcpManager = getMCPManager();
       const req = this.options.req;
       /** Read by the lazy resolver below, which can outlive `disposeClient` (see buildMessages). */
       const scope = captureAgentTurnScope(this.options);
       const resolveMCPConfig = createMCPConfigResolver(() => resolveConfigServers(req));
+      const applyResumeContext = createResumeContext({
+        req,
+        resolveMCPConfig,
+        primary: this.options.agent,
+        conversationId: this.conversationId,
+        turnContextPin,
+        conversationAgents: graphAgents,
+        mcpManager: getMCPManager(),
+        getMCPRegistry: getMCPServersRegistry,
+        getRoleByName: db.getRoleByName,
+        getUserMemories: db.getUserMemories,
+        getFormattedMemories: db.getFormattedMemories,
+        getConvoContextAnchor: db.getConvoContextAnchor,
+        getMessages: db.getMessages,
+        search: {
+          turn: this.options,
+          files: AgentClient.prototype.getProcessableAttachmentsForEndpoint.call(
+            this,
+            requestFiles,
+            modelBoundRequestFiles,
+          ),
+          earlier: resumeSharedFiles,
+          messages: storedMessages,
+          messageId: this.parentMessageId,
+          createHandlers: createContextHandlers,
+        },
+        target: this,
+      });
       const [resumeScopedContext] = await Promise.all([
         buildAgentScopedContext({
           agentIds: agents.map((agent) => agent?.id).filter(Boolean),
@@ -5324,136 +5079,18 @@ class AgentClient extends BaseClient {
       await Promise.all(
         agents
           .filter((agent) => agent?.id)
-          .map(async (agent) => {
-            agent.instructions = agent.instructions?.trim() || undefined;
-            agent.additional_instructions = agent.additional_instructions?.trim() || undefined;
-            const scopedContext = resumeScopedContext.get(agent.id);
-            await applyContextToAgent({
-              agent,
-              agentId: agent.id,
-              logger,
-              mcpManager: resumeMcpManager,
-              resolveMCPConfig,
-              user: this.options.req.user,
-              sharedRunContext: scopedContext ?? '',
-              ephemeralAgent:
-                agent === this.options.agent ? this.options.req.body.ephemeralAgent : undefined,
-            });
-            assertModelBoundContent({
-              onTraversalFailure: reportLocatorTraversalFailure,
-              filters: this.options.req.config?.filters,
-              legacyPii: this.options.req.config?.messageFilter?.pii,
-              agents: [agent],
-              files: scopedContext ? [scopedContext] : [],
-            });
-          }),
+          .map((agent) => applyResumeContext(agent, resumeScopedContext.get(agent.id))),
       );
-      const wrappedResumeLazyDescriptors = new WeakSet();
-      const validatedResumeAgents = new WeakSet(agents.filter((agent) => agent != null));
-      const wrapResumeLazyAttachmentValidation = (configs) => {
-        const pending = [...configs];
-        const visitedConfigs = new WeakSet();
-        for (let index = 0; index < pending.length; index++) {
-          const config = pending[index];
-          if (!config || visitedConfigs.has(config)) {
-            continue;
-          }
-          visitedConfigs.add(config);
-          pending.push(...(config.subagentAgentConfigs ?? []));
-          for (const graph of config.subagentGraphConfigs ?? []) {
-            pending.push(...graph.memberConfigs);
-          }
-          for (const descriptor of config.lazySubagentConfigs ?? []) {
-            pending.push(descriptor);
-            if (
-              wrappedResumeLazyDescriptors.has(descriptor) ||
-              typeof descriptor?.resolve !== 'function'
-            ) {
-              continue;
-            }
-            wrappedResumeLazyDescriptors.add(descriptor);
-            const resolve = descriptor.resolve;
-            descriptor.resolve = async (context) => {
-              const resolved = await resolve(context);
-              const resolvedAgents = collectReachableAgents([resolved]);
-              const unvalidatedAgents = resolvedAgents.filter(
-                (agent) => agent != null && !validatedResumeAgents.has(agent),
-              );
-              if (unvalidatedAgents.length === 0) {
-                wrapResumeLazyAttachmentValidation(resolvedAgents);
-                return resolved;
-              }
-              const liveResumeSharedFiles = this.turnSharedAttachmentFiles ?? resumeSharedFiles;
-              const liveResumeSharedFileIds = collectFileIds(liveResumeSharedFiles);
-              const lateAttachmentsByAgentId =
-                buildAgentContextAttachmentsByAgentId(unvalidatedAgents);
-              const lateEndpointsByAgentId = new Map(
-                unvalidatedAgents
-                  .filter((agent) => agent?.id)
-                  .map((agent) => [agent.id, { endpoint: agent.endpoint }]),
-              );
-              const lateScopedAttachmentMap = buildTurnScopedAttachmentMap({
-                scope,
-                agents: unvalidatedAgents,
-                attachmentsByAgentId: lateAttachmentsByAgentId,
-                sharedRunAttachmentIds: liveResumeSharedFileIds,
-              });
-              for (const [agentId, attachments] of lateScopedAttachmentMap) {
-                this.turnScopedAttachmentsByAgentId.set(agentId, attachments);
-              }
-              for (const [agentId, agentEndpoint] of lateEndpointsByAgentId) {
-                this.turnAttachmentEndpointsByAgentId.set(agentId, agentEndpoint);
-              }
-              const lateScopedContext = await buildAgentScopedContext({
-                agentIds: unvalidatedAgents.map((agent) => agent?.id).filter(Boolean),
-                attachmentsByAgentId: lateAttachmentsByAgentId,
-                sharedRunAttachmentIds: liveResumeSharedFileIds,
-                sharedAttachments: liveResumeSharedFiles,
-                historicalFileIds: this.turnHistoricalAttachmentIds,
-                req,
-                endpoint: getTurnScopeEndpoint(scope),
-                endpointType: scope.endpointType,
-                endpointsByAgentId: lateEndpointsByAgentId,
-                tokenCountFn: (text) => countTokens(text),
-              });
-              const lateScopedAttachments = [...lateScopedAttachmentMap.values()].flat();
-              resumeScopedAttachments.push(...lateScopedAttachments);
-              resumeAttachmentTelemetryFiles.push(...lateScopedAttachments);
-              AgentClient.prototype.assertTurnAttachmentLimits.call(
-                this,
-                liveResumeSharedFiles,
-                resumeScopedAttachments,
-                scope,
-              );
-              for (const agent of unvalidatedAgents) {
-                agent.instructions = agent.instructions?.trim() || undefined;
-                agent.additional_instructions = agent.additional_instructions?.trim() || undefined;
-                const scopedContext = lateScopedContext.get(agent.id);
-                await applyContextToAgent({
-                  agent,
-                  agentId: agent.id,
-                  logger,
-                  mcpManager: resumeMcpManager,
-                  resolveMCPConfig,
-                  user: req.user,
-                  sharedRunContext: scopedContext ?? '',
-                });
-                assertModelBoundContent({
-                  onTraversalFailure: reportLocatorTraversalFailure,
-                  filters: req.config?.filters,
-                  legacyPii: req.config?.messageFilter?.pii,
-                  agents: [agent],
-                  files: scopedContext ? [scopedContext] : [],
-                });
-                validatedResumeAgents.add(agent);
-              }
-              wrapResumeLazyAttachmentValidation(resolvedAgents);
-              return resolved;
-            };
-          }
-        }
-      };
-      wrapResumeLazyAttachmentValidation(agents);
+      prepareLateChatAgents(this, agents, {
+        scope,
+        admit: applyResumeContext,
+        collect: collectReachableAgents,
+        prepared: agents,
+        sharedFiles: resumeSharedFiles,
+        scopedFiles: resumeScopedAttachments,
+        telemetryFiles: resumeAttachmentTelemetryFiles,
+        buildScopedContext: buildAgentScopedContext,
+      });
       const modelBoundCallback = AgentClient.prototype.createModelBoundChatModelCallback.call(this);
       const attachmentMemoryCallback = createAgentMemoryCallback(this.attachmentMemoryContext);
 
@@ -5500,9 +5137,12 @@ class AgentClient extends BaseClient {
       const activityHandlers =
         activityPhase?.handlers(offsetHandlers) ??
         (activityLabel ? createAssistantPhaseStampingHandlers(offsetHandlers) : offsetHandlers);
-      run = await createRun({
+      const loop = await createRunLoop({
         sdkModelHost: this.options.req?.app?.locals?.sdkModelHost,
         sdkFiles: this.options.sdkFiles,
+        ...createA2ARunOptions(this.options, {
+          onContext: () => void this.publishRunContextMeta({ live: true }),
+        }),
         sdkResumeState: { content: seedContent, steps: runSteps },
         grantExecution: grantExecution(getMCPRequestContext(this.options.req)),
         recordGrantDenial: createScheduledMCPPolicyRecorder(
@@ -5532,7 +5172,6 @@ class AgentClient extends BaseClient {
         approvalCard: showsApprovalCard(this.options.req),
         toolApprovalStorage: db,
         reviewedToolApprovals,
-        resolvedToolApprovalHooks,
         skillLearning: resolveChatSkillLearning({
           client: this,
           agents: graphAgents,
@@ -5608,9 +5247,7 @@ class AgentClient extends BaseClient {
         sessionSendApproval,
       });
 
-      if (!run) {
-        throw new Error('Failed to create run for resume');
-      }
+      run = loop.run;
 
       hydrateResumeRunSteps(runSteps, this.stepMap, run.Graph, seedContent);
 
@@ -5645,11 +5282,13 @@ class AgentClient extends BaseClient {
       }
       await this.publishRunContextMeta?.();
       try {
-        await run.resume(
-          resumeValue,
-          config,
-          { callbacks: { [Callback.TOOL_ERROR]: logToolError } },
-          commandOptions,
+        await loop.execute((built) =>
+          built.resume(
+            resumeValue,
+            config,
+            { callbacks: { [Callback.TOOL_ERROR]: logToolError } },
+            commandOptions,
+          ),
         );
       } finally {
         reasoningLabel?.complete();
@@ -5674,11 +5313,17 @@ class AgentClient extends BaseClient {
         getLatestEventActorSummary(this.contentParts) ?? this.eventActorSummary;
       const contentBeforeReshape = [...this.contentParts];
       this.applyHideSequentialOutputsFilter();
+      this.seededParts = countSeededParts(
+        contentBeforeReshape,
+        this.contentParts,
+        this.seededParts,
+      );
       this.rebaseActivityPhaseBounds(contentBeforeReshape);
       /** BaseClient spreads `metadata` onto the response row. */
       this.metadata = settleOutputTruncation(this.truncationSink, this.contentParts, {
         continued: this.options.req?.body?.isContinued === true,
       });
+      settleA2AAnswer(this.run, this.contentParts);
     } catch (err) {
       if (isAgentAttachmentLimitError(err) || isAttachmentObjectNotFoundError(err)) {
         logger.warn(
@@ -5755,6 +5400,17 @@ class AgentClient extends BaseClient {
           balance: balanceConfig,
           transactions: transactionsConfig,
         });
+        await recordResumedFallbackUsage(db, turnUsage(this), {
+          seeded: this.seededParts,
+          unbilled: this.isUnbilled(),
+          usage: this.getStreamUsage(),
+          encoding: this.getEncoding(),
+          contentParts: this.contentParts,
+          collectedUsage: this.collectedUsage,
+          aborted: abortController?.signal?.aborted === true,
+          balance: balanceConfig,
+          transactions: transactionsConfig,
+        });
       } catch (err) {
         logger.error(
           '[api/server/controllers/agents/client.js #resumeCompletion] Error in cleanup phase',
@@ -5812,6 +5468,10 @@ class AgentClient extends BaseClient {
    *   title derives from the user's input only (`contentParts` is empty).
    */
   async titleConvo({ text, abortController, immediate = false }) {
+    const remote = resolveA2ATitle(this.options, text);
+    if (remote) {
+      return remote.title;
+    }
     if (!this.run) {
       if (!immediate) {
         throw new Error('Run not initialized');
@@ -5833,161 +5493,24 @@ class AgentClient extends BaseClient {
       return;
     }
 
-    const appConfig = req.config;
-    let endpoint = agent.endpoint;
-
-    /** @type {import('@librechat/agents').ClientOptions} */
-    let clientOptions = {
-      model: agent.model || agent.model_parameters.model,
-    };
-
-    let titleProviderConfig = getProviderConfig({ provider: endpoint, appConfig });
-
-    const titleConfig = resolveTitleConfig({
-      appConfig,
-      endpoint,
-      customEndpointConfig: titleProviderConfig.customEndpointConfig,
-    });
-
-    if (titleConfig.titleConvo === false) {
-      logger.debug(
-        `[api/server/controllers/agents/client.js #titleConvo] Title generation disabled for endpoint "${endpoint}"`,
-      );
-      return;
-    }
-
-    if (titleConfig.titleEndpoint && titleConfig.titleEndpoint !== endpoint) {
-      try {
-        titleProviderConfig = getProviderConfig({
-          provider: titleConfig.titleEndpoint,
-          appConfig,
-        });
-        endpoint = titleConfig.titleEndpoint;
-      } catch (error) {
-        logger.warn(
-          `[api/server/controllers/agents/client.js #titleConvo] Error getting title endpoint config for "${titleConfig.titleEndpoint}", falling back to default`,
-          getSafeErrorMetadata(error),
-        );
-        // Fall back to original provider config
-        endpoint = agent.endpoint;
-        titleProviderConfig = getProviderConfig({ provider: endpoint, appConfig });
-      }
-    }
-
-    if (titleConfig.titleModel && titleConfig.titleModel !== Constants.CURRENT_MODEL) {
-      clientOptions.model = titleConfig.titleModel;
-    }
-
-    const options = await titleProviderConfig.getOptions({
-      req,
-      endpoint,
-      model_parameters: clientOptions,
-      db: {
-        getUserKey: db.getUserKey,
-        getUserKeyValues: db.getUserKeyValues,
-      },
-    });
-
-    let provider = options.provider ?? titleProviderConfig.overrideProvider ?? agent.provider;
-    if (
-      endpoint === EModelEndpoint.azureOpenAI &&
-      options.llmConfig?.azureOpenAIApiInstanceName == null
-    ) {
-      provider = Providers.OPENAI;
-    } else if (
-      endpoint === EModelEndpoint.azureOpenAI &&
-      options.llmConfig?.azureOpenAIApiInstanceName != null &&
-      provider !== Providers.AZURE
-    ) {
-      provider = Providers.AZURE;
-    }
-
-    /** @type {import('@librechat/agents').ClientOptions} */
-    clientOptions = prepareTitleClientOptions({
-      llmConfig: options.llmConfig,
-      configOptions: options.configOptions,
-      titleMethod: titleConfig.titleMethod,
-    });
-
-    if (
-      provider === Providers.GOOGLE &&
-      (titleConfig.titleMethod === TitleMethod.FUNCTIONS ||
-        titleConfig.titleMethod === TitleMethod.STRUCTURED)
-    ) {
-      clientOptions.json = true;
-    }
-
-    /** Resolve request-based headers across provider-specific header locations:
-     *  OpenAI `configuration.defaultHeaders`, Anthropic `clientOptions.defaultHeaders`
-     *  (preserved above), and Google `customHeaders`. Uses the `req` captured at
-     *  entry — `disposeClient` nulls `this.options.req` and can race this async
-     *  title flow, which would blank the user context mid-generation.
-     */
-    resolveConfigHeaders({
-      llmConfig: clientOptions,
-      user: createSafeUser(req?.user),
-      tenantId: resolveRequestTenantId(req ?? {}),
-      body: {
-        messageId: this.responseMessageId,
-        conversationId: this.conversationId,
-        parentMessageId: this.parentMessageId,
-      },
-      agent: createSafeAgent(this.options.agent),
-    });
-
-    const { handleLLMEnd, collected: collectedUsage } = createUsageCollector(provider);
-
-    try {
-      await requirePrivateTextAdmission(req, abortController.signal);
-      const titleResult = await this.run.generateTitle({
-        provider,
-        clientOptions,
-        inputText: text,
+    /** Reads the turn at entry: `disposeClient` clears these fields and can race the title. */
+    return generateRunTitle(
+      { db, recordUsage: (charge) => this.recordCollectedUsage(charge) },
+      {
+        req,
+        agent,
+        text,
+        run: this.run,
+        userId: this.user,
+        signal: abortController.signal,
         contentParts: immediate ? [] : this.contentParts,
-        titleMethod: titleConfig.titleMethod,
-        titlePrompt: titleConfig.titlePrompt,
-        titlePromptTemplate: titleConfig.titlePromptTemplate,
-        chainOptions: {
-          runName: 'TitleRun',
-          signal: abortController.signal,
-          callbacks: [
-            {
-              handleLLMEnd,
-            },
-          ],
-          configurable: {
-            thread_id: this.conversationId,
-            user_id: this.user ?? this.options.req.user?.id,
-          },
+        ids: {
+          messageId: this.responseMessageId,
+          conversationId: this.conversationId,
+          parentMessageId: this.parentMessageId,
         },
-      });
-
-      const balanceConfig = getBalanceConfig(appConfig);
-      const transactionsConfig = getTransactionsConfig(appConfig);
-      await this.recordCollectedUsage({
-        collectedUsage,
-        context: 'title',
-        model: clientOptions.model,
-        balance: balanceConfig,
-        transactions: transactionsConfig,
-        messageId: this.responseMessageId,
-        endpointTokenConfig: options.endpointTokenConfig,
-        crossEndpoint: true,
-      }).catch((err) => {
-        logger.error(
-          '[api/server/controllers/agents/client.js #titleConvo] Error recording collected usage',
-          getSafeErrorMetadata(err),
-        );
-      });
-
-      return sanitizeTitle(titleResult.title);
-    } catch (err) {
-      logger.error(
-        '[api/server/controllers/agents/client.js #titleConvo] Error',
-        getSafeErrorMetadata(err),
-      );
-      return;
-    }
+      },
+    );
   }
 
   /**
@@ -6010,6 +5533,9 @@ class AgentClient extends BaseClient {
     completionTokens,
     context,
   }) {
+    if (this.isUnbilled()) {
+      return;
+    }
     await recordTurnFallbackUsage(db, turnUsage(this), {
       model,
       usage,

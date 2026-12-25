@@ -20,6 +20,14 @@ import {
   anthropicSettings,
 } from './types';
 import {
+  isGeminiHelium,
+  isGeminiCarbon,
+  isGeminiLongDecodeModel,
+  getGeminiForegroundLimits,
+  supportsGoogleThinkingLevel,
+  supportsGeminiXHighThinking,
+} from './gemini';
+import {
   hasAlwaysOnThinking,
   hasAdaptiveHaikuThinking,
   hasBetweenToolsThinkingFloor,
@@ -32,8 +40,7 @@ import {
   reasoningOverrideSchema,
   ReasoningParameterFormat,
 } from './schemas';
-import { isGeminiCarbon, getGeminiForegroundLimits, supportsGeminiXHighThinking } from './gemini';
-import { gpt6Tier, gpt6Release, alwaysReasons, supportsProMode } from './families';
+import { gpt6Tier, gpt6Release, isGpt6Cyber, alwaysReasons, supportsProMode } from './families';
 import { resolveEffectiveUseResponsesApi } from './file-config';
 import { clampSettingRange } from './generate';
 
@@ -1395,7 +1402,7 @@ export function resolveReasoningSetting({
     if (getGoogleThinkingBudgetBounds(model) != null) {
       return findReasoningSetting(settings, 'thinkingBudget');
     }
-    if (/gemini-(?:[3-9]|\d{2,})|gemma-(?:[4-9]|\d{2,})/i.test(model)) {
+    if (supportsGoogleThinkingLevel(model)) {
       return findReasoningSetting(settings, 'thinkingLevel');
     }
     return undefined;
@@ -1787,7 +1794,7 @@ function applyModelFamilyDefaults(
         : setting,
     );
   }
-  if (model === 'gpt-6-cyber' && endpoint === EModelEndpoint.openAI) {
+  if (isGpt6Cyber(model) && endpoint === EModelEndpoint.openAI) {
     return settings
       .filter(
         (setting) =>
@@ -1875,7 +1882,7 @@ function applyModelFamilyDefaults(
         !['thinking', 'thinkingBudget', 'temperature', 'topP', 'topK'].includes(setting.key),
     );
   }
-  /** Sonnet 5.5+ keeps the toggle: "off" maps to its `between_tools` floor. */
+  /** Sonnet 5.5 keeps the toggle: "off" maps to its `between_tools` floor. */
   if (hasBetweenToolsThinkingFloor(model)) {
     return settings
       .map((setting) =>
@@ -1905,12 +1912,15 @@ function applyModelFamilyDefaults(
           )
           .map((setting) => {
             if (setting.key === 'maxOutputTokens') {
-              const max = googleSettings.maxOutputTokens.reset(model);
+              const defaultOutput = googleSettings.maxOutputTokens.reset(model);
+              const maxOutput = googleSettings.maxOutputTokens.limit(model);
               return {
                 ...setting,
-                default: max,
-                ...(getGeminiForegroundLimits(model) &&
-                  setting.range && { range: { ...setting.range, max, modelSpecific: true } }),
+                default: defaultOutput,
+                ...((isGeminiLongDecodeModel(model) || getGeminiForegroundLimits(model)) &&
+                  setting.range && {
+                    range: { ...setting.range, max: maxOutput, modelSpecific: true },
+                  }),
               };
             }
             if (setting.key === 'thinkingLevel' && levelsOnly) {
@@ -1918,6 +1928,7 @@ function applyModelFamilyDefaults(
                 ...setting,
                 options: [
                   ThinkingLevel.unset,
+                  ...(isGeminiHelium(model) ? [ThinkingLevel.minimal] : []),
                   ThinkingLevel.low,
                   ThinkingLevel.medium,
                   ThinkingLevel.high,

@@ -6,6 +6,7 @@ import {
   makeSlackPlan,
   validArtifact,
   renderAgentAnswer,
+  streamFinalization,
   renderRichAnswer,
   supportedRenderer,
   presentationFormat,
@@ -139,6 +140,47 @@ describe('Slack answer rendering', () => {
       const text = stopped('word '.repeat(20_000), false, 1);
       expect(text).toContain('Stopped.');
       expect(text).toContain('Reply shortened');
+    });
+  });
+
+  describe('an answer that is not whole', () => {
+    const plan = (
+      text: string,
+      incomplete: NonNullable<ChannelRunView['snapshot']>['incomplete'],
+      native = false,
+    ) => {
+      const view = run();
+      view.snapshot = {
+        text,
+        incomplete,
+        status: 'completed',
+        elapsedMs: 1250,
+        responseId: 'resp_1',
+      };
+      const made = makeSlackPlan(view, native);
+      expect(streamFinalization(view, made.parts, '', made.rendererVersion)).toBeNull();
+      return made.parts.map((part) => part.text).join('\n');
+    };
+
+    it.each([
+      ['max_output_tokens', 'length limit'],
+      ['max_tool_calls', 'step limit'],
+      ['content_filter', 'content filter'],
+    ] as const)('says why it ends (%s)', (incomplete, reason) => {
+      for (const native of [true, false]) {
+        const text = plan('Half an answer', incomplete, native);
+        expect(text).toMatch(/Half an answer\n\nThe /);
+        expect(text).toContain(reason);
+      }
+      const empty = plan('', incomplete);
+      expect(empty).toContain(reason);
+      expect(empty).not.toContain('without a text reply');
+    });
+
+    it('leaves out a formatted view it had not finished', () => {
+      const text = plan('Here it is:\n```librechat-presentation\n{"blocks":[', 'max_output_tokens');
+      expect(text).toContain('length limit');
+      expect(text).not.toContain('"blocks"');
     });
   });
 
@@ -673,6 +715,28 @@ describe('immutable Slack plans', () => {
     view.snapshot!.status = 'completed';
     delete view.snapshot!.responseId;
     expect(() => makeSlackPlan(view)).toThrow('cursor');
+  });
+
+  it('maps stable unreadable-file failure codes to actionable Slack copy without retry wording', () => {
+    const view = run();
+    view.snapshot = {
+      status: 'failed',
+      failureCode: 'inbound_files_missing_scope',
+      text: '',
+      elapsedMs: 10,
+    };
+    const plan = makeSlackPlan(view, true);
+    expect(plan.parts[0].text).toContain('files:read');
+    expect(plan.parts[0].text).not.toContain('Please try again');
+
+    const vision = run();
+    vision.snapshot = {
+      status: 'failed',
+      failureCode: 'inbound_files_vision_disabled',
+      text: '',
+      elapsedMs: 10,
+    };
+    expect(makeSlackPlan(vision, true).parts[0].text).toContain('vision enabled');
   });
 
   it('handles empty answers and unavailable attachments without claiming success text', () => {

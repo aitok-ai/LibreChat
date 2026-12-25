@@ -70,6 +70,10 @@ const OAuthOptionsBaseSchema = z.object({
     .optional(),
   /** Token exchange method */
   token_exchange_method: z.nativeEnum(TokenExchangeMethodEnum).optional(),
+  /** Token endpoint auth method to request when dynamically registering a client. */
+  registration_token_endpoint_auth_method: z
+    .enum(['none', 'client_secret_basic', 'client_secret_post'])
+    .optional(),
   /** Supported grant types (defaults to ['authorization_code', 'refresh_token']) */
   grant_types_supported: z.array(z.string()).optional(),
   /** Supported token endpoint authentication methods (defaults to ['client_secret_basic', 'client_secret_post']) */
@@ -138,6 +142,19 @@ const OAuthOptionsBaseSchema = z.object({
    * from user-managed servers.
    */
   send_resource_parameter: z.boolean().optional(),
+  /**
+   * Whether to omit the OIDC `prompt=consent` query parameter that `@modelcontextprotocol/sdk`
+   * appends to `/authorize` whenever `scope` includes `offline_access`.
+   *
+   * Default: `false`. Authorization servers such as Microsoft Entra ID reject forced user
+   * consent (`AADSTS90094`) in tenants where user consent is restricted even after an admin
+   * has already granted consent. Any `prompt` explicitly present on `authorization_url` is
+   * still preserved without duplication.
+   *
+   * This field is only accepted from trusted/admin MCP configuration and is rejected from
+   * user-managed servers.
+   */
+  skip_offline_access_consent_prompt: z.boolean().optional(),
   /** OAuth revocation endpoint (optional - can be auto-discovered) */
   revocation_endpoint: z
     .string()
@@ -175,6 +192,7 @@ const UserOAuthOptionsSchema = OAuthOptionsBaseSchema.omit({
   audience: true,
   forward_audience_on_refresh: true,
   send_resource_parameter: true,
+  skip_offline_access_consent_prompt: true,
   client_secretPreview: true,
 })
   .extend({
@@ -185,6 +203,7 @@ const UserOAuthOptionsSchema = OAuthOptionsBaseSchema.omit({
     audience: z.never().optional(),
     forward_audience_on_refresh: z.never().optional(),
     send_resource_parameter: z.never().optional(),
+    skip_offline_access_consent_prompt: z.never().optional(),
   })
   .superRefine(validateOAuthClientCredentials);
 
@@ -443,6 +462,12 @@ const BaseOptionsSchema = z.object({
          * values (e.g. username, project key, base URL) to render as plain text.
          */
         sensitive: z.boolean().optional(),
+        /**
+         * When true the server keeps its tools while the variable is unset, for example to
+         * let a user replace a shared credential with their own. Defaults to required. Has no
+         * effect on a variable used in the URL's host or in `oauth`.
+         */
+        optional: z.boolean().optional(),
       }),
     )
     .optional(),

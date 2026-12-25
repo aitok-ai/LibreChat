@@ -1,9 +1,8 @@
 import { memo, useCallback, useMemo, Suspense } from 'react';
 import { useAtomValue } from 'jotai';
-import { SquarePen } from 'lucide-react';
 import { useLocation } from 'react-router-dom';
 import { EModelEndpoint } from 'librechat-data-provider';
-import { Skeleton, Sidebar, Button, TooltipAnchor, pxToRem } from '@librechat/client';
+import { Button, Sidebar, pxToRem, Skeleton, SectionIcons, TooltipAnchor } from '@librechat/client';
 import type { CSSProperties, MouseEvent } from 'react';
 import type { NavLink } from '~/common';
 import { useAskBeforePanelSwitch, leaveGuardAtom } from '~/components/Workspace/Page/guard';
@@ -83,7 +82,7 @@ const NewChatButton = memo(function NewChatButton({
             aria-keyshortcuts={ariaKey}
             onClick={onNewChat}
           >
-            <SidebarIcon icon={SquarePen} className="h-5 w-5 shrink-0" />
+            <SidebarIcon icon={SectionIcons.newChat} className="h-5 w-5 shrink-0" />
             <span data-sidebar-navigation-label="" aria-hidden={!showLabels}>
               {localize('com_ui_new_chat')}
             </span>
@@ -286,6 +285,7 @@ function ExpandedPanel({
 
   return (
     <div
+      data-icon-motion-scope="sidebar"
       data-sidebar-labels={showLabels}
       data-sidebar-transition={animateLayout ? undefined : 'none'}
       className="border-border-light bg-surface-sidebar flex h-full shrink-0 flex-col gap-2 border-e px-2 pb-2"
@@ -318,7 +318,9 @@ function ExpandedPanel({
       />
       {coreReady ? (
         <>
-          <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-x-hidden overflow-y-auto">
+          {/* A scroll container clips what its rows draw outside themselves, so it reaches into
+              the rail's padding to leave room for their focus rings without moving them. */}
+          <div className="-mx-2 -my-1.5 flex min-h-0 flex-1 scroll-py-1.5 flex-col gap-1 overflow-x-hidden overflow-y-auto px-2 py-1.5">
             <AgentMarketplaceButton layout={showLabels ? 'labels' : 'icon'} />
             {visibleLinks.map((link) => (
               <NavIconButton

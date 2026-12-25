@@ -17,6 +17,7 @@ function createDeps(overrides: Partial<ErasureResolverDeps> = {}) {
     invalidateCachedTools: jest.fn().mockResolvedValue(undefined),
     getMCPManager: jest.fn(() => ({ disconnectUserConnection })),
     openCheckpointDeletion: jest.fn(),
+    getFileDeleter: jest.fn(),
     deleteSharedLinks: jest.fn(),
     deleteSubscriptions: jest.fn(),
     withdrawTokenConnections: jest.fn(),
@@ -47,6 +48,21 @@ describe('createErasureResolver', () => {
     expect(result.deps.openCheckpointDeletion).toBe(deps.openCheckpointDeletion);
     expect(result.deps.deleteSharedLinks).toBe(deps.deleteSharedLinks);
     expect(result.deps.withdrawTokenConnections).toBe(deps.withdrawTokenConnections);
+  });
+
+  it('removes the avatar through the strategy the caller falls back to', async () => {
+    const deleteFile = jest.fn();
+    const getFileDeleter = jest.fn(() => deleteFile);
+    const { deps } = createDeps({ fallbackFileStrategy: 'firebase', getFileDeleter });
+    const { deps: erasure } = await createErasureResolver(deps)({
+      ...target,
+      profile: { avatar: 'https://storage.example.com/images/user-1/avatar-1.png' },
+    });
+
+    await erasure.deleteAvatar?.();
+
+    expect(getFileDeleter).toHaveBeenCalledWith('firebase');
+    expect(deleteFile).toHaveBeenCalled();
   });
 
   it('passes the loaded external identity so principal resolution does not re-read the user', async () => {
@@ -115,6 +131,7 @@ describe('createErasureResolver', () => {
         deleteUserInstalls: jest.fn(record('installs')),
         deleteUserToolFavorites: jest.fn(record('favorites')),
         cancelUserToolFavoriteDeletion: jest.fn(record('cancelFavorites')),
+        deleteUserIntegrationAccounts: jest.fn(record('integrations')),
         findMCPServerOAuthTokenUserIds: jest.fn(record('tokens')),
         findMCPServerViewerEntries: jest.fn(record('viewers')),
         findMCPServerViewerUserIds: jest.fn(record('viewerUsers')),
@@ -135,6 +152,7 @@ describe('createErasureResolver', () => {
       await erasure.deleteUserInstalls?.('user-1');
       await erasure.deleteUserToolFavorites('user-1', 'attempt');
       await erasure.cancelUserToolFavoriteDeletion?.('user-1', 'attempt');
+      await erasure.deleteUserIntegrationAccounts?.('user-1');
       await erasure.findMCPServerOAuthTokenUserIds?.('srv');
       await erasure.findMCPServerViewerEntries?.('srv-id');
       await erasure.findMCPServerViewerUserIds?.([]);
@@ -148,7 +166,7 @@ describe('createErasureResolver', () => {
     });
 
     expect(seen).toMatchObject({ listings: 'tenant-1', installs: 'tenant-1' });
-    expect(Object.keys(seen)).toHaveLength(14);
+    expect(Object.keys(seen)).toHaveLength(15);
     expect(Object.values(seen).every((tenant) => tenant === 'tenant-1')).toBe(true);
   });
 

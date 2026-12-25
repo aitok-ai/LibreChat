@@ -6,6 +6,7 @@ jest.mock('nanoid', () => ({
 }));
 
 jest.mock('@librechat/api', () => ({
+  getReplacer: jest.requireActual('@librechat/api').getReplacer,
   collectGoogleThoughtSignatures: (...args) =>
     jest.requireActual('@librechat/api').collectGoogleThoughtSignatures(...args),
   captureResponseAccountingUsage: (...args) =>
@@ -44,8 +45,10 @@ jest.mock('@librechat/api', () => ({
       : null,
   ),
   isCodeArtifactToolOutput: jest.requireActual('@librechat/api').isCodeArtifactToolOutput,
+  omitReasoningReplayFromDelta: jest.requireActual('@librechat/api').omitReasoningReplayFromDelta,
   isCodeSessionToolName: jest.requireActual('@librechat/api').isCodeSessionToolName,
   collectToolCallIds: jest.requireActual('@librechat/api').collectToolCallIds,
+  getProviderImage: jest.requireActual('@librechat/api').getProviderImage,
   getImageAttachmentContent: jest.requireActual('@librechat/api').getImageAttachmentContent,
   enqueueMCPFileArtifacts: (...args) =>
     jest.requireActual('@librechat/api').enqueueMCPFileArtifacts(...args),
@@ -53,8 +56,8 @@ jest.mock('@librechat/api', () => ({
     jest.requireActual('@librechat/api').createMCPStreamAttachmentEmitter(...args),
   createMCPResponsesAttachmentEmitter: (...args) =>
     jest.requireActual('@librechat/api').createMCPResponsesAttachmentEmitter(...args),
-  captureSubagentIdentity: jest.requireActual('@librechat/api').captureSubagentIdentity,
-  feedSubagentAggregator: jest.requireActual('@librechat/api').feedSubagentAggregator,
+  nameSubagentServers: jest.requireActual('@librechat/api').nameSubagentServers,
+  bufferSubagentUpdate: jest.requireActual('@librechat/api').bufferSubagentUpdate,
   createToolTimingAdapter: jest.requireActual('@librechat/api').createToolTimingAdapter,
   stampCommandExecutor: jest.requireActual('@librechat/api').stampCommandExecutor,
   stampSkillId: jest.requireActual('@librechat/api').stampSkillId,
@@ -803,11 +806,67 @@ describe('createToolEndCallback', () => {
       await Promise.all(artifactPromises);
       expect(saveBase64Image).toHaveBeenCalledWith(
         'data:image/png;base64,original',
-        expect.objectContaining({ req, endpoint: 'anthropic' }),
+        expect.objectContaining({ req, endpoint: 'anthropic', toolName: 'flux' }),
       );
       expect(artifact.content).toBe(content);
     },
   );
+
+  it('emits authenticated Remote Agent URLs for every generated image', async () => {
+    const { saveBase64Image } = require('~/server/services/Files/process');
+    const { writeAttachmentEvent } = require('@librechat/api');
+    saveBase64Image
+      .mockResolvedValueOnce({
+        file_id: 'image-1',
+        filename: 'first.png',
+        filepath: '/images/user/first.png',
+        type: 'image/png',
+      })
+      .mockResolvedValueOnce({
+        file_id: 'image-2',
+        filename: 'second.webp',
+        filepath: '/images/user/second.webp',
+        type: 'image/webp',
+      });
+    res.headersSent = true;
+    res.writableEnded = false;
+    const tracker = { nextSequence: jest.fn().mockReturnValueOnce(1).mockReturnValueOnce(2) };
+    const callback = require('../callbacks').createResponsesToolEndCallback({
+      req,
+      res,
+      tracker,
+      artifactPromises,
+    });
+
+    await callback(
+      {
+        output: {
+          name: 'stable-diffusion',
+          tool_call_id: 'image-call',
+          artifact: {
+            content: [
+              { type: 'image_url', image_url: { url: 'data:image/png;base64,first' } },
+              { type: 'image_url', image_url: { url: 'data:image/webp;base64,second' } },
+            ],
+          },
+        },
+      },
+      { run_id: 'run-image', thread_id: 'thread-image', provider: 'anthropic' },
+    );
+    await Promise.all(artifactPromises);
+
+    expect(writeAttachmentEvent.mock.calls.map((call) => call[2])).toEqual([
+      expect.objectContaining({
+        file_id: 'image-1',
+        url: '/api/agents/v1/files/image-1/content',
+      }),
+      expect.objectContaining({
+        file_id: 'image-2',
+        type: 'image/webp',
+        url: '/api/agents/v1/files/image-2/content',
+      }),
+    ]);
+  });
 
   it.each(['createToolEndCallback', 'createResponsesToolEndCallback'])(
     '%s hands each saved image to the code queue of the agent that generated it',
@@ -933,6 +992,10 @@ describe('createToolEndCallback', () => {
         messageId: 'run-mcp',
         conversationId: 'thread-mcp',
       });
+      expect(saveBase64Image).toHaveBeenCalledWith(
+        'data:image/png;base64,image',
+        expect.objectContaining({ toolName: 'download_mcp_docs' }),
+      );
       expect(settled[1]).toMatchObject({ file_id: 'img-1' });
     },
   );
@@ -2303,5 +2366,63 @@ describe('isStreamWritable', () => {
 
   it('returns true on the happy path: headers sent, not ended, no streamId', () => {
     expect(isStreamWritable({ headersSent: true, writableEnded: false }, null)).toBe(true);
+  });
+});
+
+describe('provider items and signed reasoning callbacks', () => {
+  it('aggregates provider output items and signed reasoning without emitting them to clients', async () => {
+    const { GenerationJobManager, sendEvent } = require('@librechat/api');
+    const { GraphEvents, createContentAggregator } = jest.requireActual('@librechat/agents');
+    const { getDefaultHandlers } = require('../callbacks');
+    const { contentParts, stepMap, aggregateContent } = createContentAggregator();
+    const handlers = getDefaultHandlers({
+      res: { write: jest.fn() },
+      aggregateContent,
+      contentParts,
+      stepMap,
+      toolEndCallback: jest.fn(),
+      collectedUsage: [],
+      streamId: 'conversation-1',
+      jobCreatedAt: 1234,
+    });
+    await handlers[GraphEvents.ON_RUN_STEP].handle(GraphEvents.ON_RUN_STEP, {
+      id: 'step-tool',
+      index: 0,
+      stepDetails: {
+        type: 'tool_calls',
+        tool_calls: [{ id: 'call-1', name: 'lookup', args: '{}' }],
+      },
+    });
+    await handlers[GraphEvents.ON_RUN_STEP].handle(GraphEvents.ON_RUN_STEP, {
+      id: 'step-msg',
+      index: 1,
+      stepDetails: { type: 'message_creation', message_creation: { message_id: 'm1' } },
+    });
+    jest.clearAllMocks();
+
+    const providerItems = {
+      origin: 'origin-digest',
+      items: [{ id: 'rs_1', type: 'reasoning', encrypted_content: 'opaque' }],
+    };
+    const replay = {
+      anthropic: { model: 'claude-test', blocks: [{ type: 'thinking', signature: 'SIG_1' }] },
+    };
+
+    await handlers[GraphEvents.ON_PROVIDER_OUTPUT_ITEMS].handle(
+      GraphEvents.ON_PROVIDER_OUTPUT_ITEMS,
+      { tool_calls: [{ id: 'call-1', providerItems }] },
+    );
+    expect(contentParts[0].tool_call.providerItems).toEqual(providerItems);
+    expect(GenerationJobManager.emitChunk).not.toHaveBeenCalled();
+    expect(sendEvent).not.toHaveBeenCalled();
+
+    await handlers[GraphEvents.ON_REASONING_DELTA].handle(GraphEvents.ON_REASONING_DELTA, {
+      id: 'step-msg',
+      delta: { content: [{ type: 'think', think: 'plan', provider_replay: replay }] },
+    });
+    const emitted = JSON.stringify(GenerationJobManager.emitChunk.mock.calls);
+    expect(contentParts[1].provider_replay).toEqual(replay);
+    expect(emitted).toContain('plan');
+    expect(emitted).not.toContain('SIG_1');
   });
 });

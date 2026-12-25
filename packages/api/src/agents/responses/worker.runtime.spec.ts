@@ -465,6 +465,7 @@ describe('background Responses execution handoff', () => {
       db: createMethods(mongoose),
       keyRuns: createKeyRunRecorder(createMethods(mongoose)),
       loadToolDefinitions: loadTools,
+      balance: { takeDecision: async () => undefined },
     } as unknown as RemoteAgentWiring);
     let admitted: object | undefined;
     const { app } = fixture((req, res, next) =>
@@ -1659,9 +1660,14 @@ describe('background Responses execution handoff', () => {
     },
   );
 
-  it.each(['stop', 'error'] as const)(
-    'does not publish a completed candidate after %s wins settlement',
-    async (mode) => {
+  it.each([
+    ['completed', 'stop'],
+    ['completed', 'error'],
+    ['incomplete', 'stop'],
+    ['incomplete', 'error'],
+  ] as const)(
+    'does not publish a candidate that is %s after %s wins settlement',
+    async (candidate, mode) => {
       let done!: () => void;
       const finished = new Promise<void>((resolve) => {
         done = resolve;
@@ -1690,7 +1696,9 @@ describe('background Responses execution handoff', () => {
             execute: async (execution) => {
               const response = {
                 ...buildPendingBackgroundResponse(record),
-                status: 'completed' as const,
+                status: candidate,
+                incomplete_details:
+                  candidate === 'incomplete' ? { reason: 'max_tool_calls' as const } : null,
                 output: [
                   {
                     type: 'message' as const,
@@ -1767,6 +1775,7 @@ describe('background Responses execution handoff', () => {
       const saved = (await scope(() => storage.read(owner, record.responseId)))!;
       expect(saved.status).toBe(mode === 'stop' ? 'cancelled' : 'failed');
       expect(saved.responseJSON).not.toContain('private provider diagnostics');
+      expect(JSON.parse(saved.responseJSON!).incomplete_details).toBeNull();
       expect(saved.pendingTerminal).toBeUndefined();
       const readApp = express();
       const methods = createMethods(mongoose);
@@ -1776,7 +1785,10 @@ describe('background Responses execution handoff', () => {
       });
       // Exercise the compiled host and its actual foreground fallback over committed history.
       const readHost = compiled.createBackgroundResponsesHost({
-        balance: { isExhausted: async () => false },
+        balance: {
+          holdDecision: async () => ({ ok: true, release: async () => undefined }),
+          releaseDecision: async () => undefined,
+        },
         isQueueReady: () => false,
         storage,
         jobs: GenerationJobManager,

@@ -13,6 +13,7 @@ const mockProjects = [
   { _id: 'p2', name: 'Guardrails' },
 ];
 const mockListed = { current: mockProjects };
+const mockShared: { current: { _id: string; name: string; owner: string }[] } = { current: [] };
 
 jest.mock('~/data-provider', () => {
   const { useInfiniteQuery } = jest.requireActual('@tanstack/react-query');
@@ -23,7 +24,9 @@ jest.mock('~/data-provider', () => {
       .useUpdateProjectMutation,
     useActiveJobs: () => ({ data: undefined }),
     useProjectsInfiniteQuery: () => ({
-      data: { pages: [{ projects: mockListed.current, nextCursor: null }] },
+      data: {
+        pages: [{ projects: mockListed.current, shared: mockShared.current, nextCursor: null }],
+      },
       isLoading: false,
     }),
     /** The real observer, so the spec sees what a disabled query actually reports. */
@@ -47,9 +50,7 @@ jest.mock('../dnd', () => ({
   useEffectiveProjectId: () => () => null,
 }));
 
-const mockProjectsAccess = { current: { loaded: true, canUse: true, canCreate: true } };
 jest.mock('~/hooks', () => ({
-  useProjectsAccess: () => mockProjectsAccess.current,
   useLocalize: () => (key: string) => key,
   useLocalStorage: () => [true, () => undefined],
   useNewConvo: () => ({ newConversation: () => undefined }),
@@ -72,7 +73,6 @@ jest.mock('@librechat/client', () => ({
   TooltipAnchor: ({ render: anchor }: { render: React.ReactNode }) => <>{anchor}</>,
 }));
 
-jest.mock('~/components/Projects/ProjectCreateDialog', () => () => null);
 jest.mock('~/components/Projects/ProjectDeleteDialog', () => () => null);
 
 jest.mock('../Convo', () => ({
@@ -151,10 +151,9 @@ describe('ProjectsSection closed projects', () => {
 });
 
 describe('ProjectsSection row menus', () => {
-  /** Ariakit's menu trigger is a hovercard anchor: it adds this to the document as it mounts. */
-  const anchors = (listen: jest.SpyInstance) =>
-    listen.mock.calls.filter(([type]) => type === 'mouseleave').length;
   const triggers = () => screen.getAllByRole('button', { name: 'com_ui_more_options' });
+  /** Ariakit gives its trigger an id to label the menu with; the placeholder has none. */
+  const mounted = () => triggers().filter((trigger) => trigger.id !== '');
   const menus = () => screen.queryAllByRole('menu');
   /** jsdom has no PointerEvent: React derives enter from `pointerover`, typed here by hand. */
   const enter = (target: Element, pointerType: string) => {
@@ -165,19 +164,11 @@ describe('ProjectsSection row menus', () => {
     });
   };
 
-  let listen: jest.SpyInstance;
-  beforeEach(() => {
-    listen = jest.spyOn(document, 'addEventListener');
-  });
-  afterEach(() => {
-    listen.mockRestore();
-  });
-
-  it('adds nothing to the document for rows nobody has reached', () => {
+  it('keeps the placeholder in rows nobody has reached', () => {
     renderSection();
 
     expect(triggers()).toHaveLength(2);
-    expect(anchors(listen)).toBe(0);
+    expect(mounted()).toHaveLength(0);
   });
 
   it('mounts the real trigger for a row the mouse enters, and keeps it', () => {
@@ -185,11 +176,11 @@ describe('ProjectsSection row menus', () => {
     const row = screen.getByRole('button', { name: 'Home' }).parentElement!;
 
     enter(row, 'mouse');
-    expect(anchors(listen)).toBe(1);
+    expect(mounted()).toHaveLength(1);
     enter(document.body, 'mouse');
     enter(row, 'mouse');
 
-    expect(anchors(listen)).toBe(1);
+    expect(mounted()).toHaveLength(1);
     expect(menus()).toHaveLength(0);
   });
 
@@ -198,7 +189,7 @@ describe('ProjectsSection row menus', () => {
 
     act(() => screen.getByRole('button', { name: 'Home' }).focus());
 
-    expect(anchors(listen)).toBe(1);
+    expect(mounted()).toHaveLength(1);
   });
 
   it('keeps the placeholder through a touch, and hands its click to the real trigger', () => {
@@ -207,13 +198,12 @@ describe('ProjectsSection row menus', () => {
 
     enter(placeholder, 'touch');
     act(() => placeholder.focus());
-    expect(anchors(listen)).toBe(0);
+    expect(mounted()).toHaveLength(0);
     expect(triggers()[0]).toBe(placeholder);
 
     fireEvent.click(placeholder);
 
-    // The mounted trigger and the open popup each attach their own listener.
-    expect(anchors(listen)).toBe(2);
+    expect(mounted()).toHaveLength(1);
     expect(menus()).toHaveLength(1);
     expect(triggers()[0]).not.toBe(placeholder);
     /** Ariakit took the click itself, so it knows its trigger and opened from it. */
@@ -227,7 +217,7 @@ describe('ProjectsSection row menus', () => {
       /** Shift+Tab from the row below reaches the options button before anything else in the row. */
       const placeholder = triggers()[1];
       act(() => placeholder.focus());
-      expect(anchors(listen)).toBe(0);
+      expect(mounted()).toHaveLength(0);
 
       fireEvent.keyDown(placeholder, { key });
 
@@ -247,7 +237,7 @@ describe('ProjectsSection row menus', () => {
     fireEvent.keyDown(placeholder, { key: 'Tab', shiftKey: true });
 
     expect(triggers()[1]).toBe(placeholder);
-    expect(anchors(listen)).toBe(0);
+    expect(mounted()).toHaveLength(0);
   });
 });
 
@@ -306,31 +296,63 @@ describe('sidebar project editing', () => {
   });
 });
 
-describe('ProjectsSection without PROJECTS.CREATE', () => {
+describe('projects others share', () => {
+  const rows = () =>
+    screen
+      .getAllByRole('button')
+      .filter((button) => button.hasAttribute('aria-expanded') && button.closest('li') != null)
+      .flatMap((button) => button.getAttribute('aria-label') ?? [])
+      .filter((name) => name !== 'com_ui_more_options');
+  const open = (row: number) =>
+    fireEvent.click(screen.getAllByRole('button', { name: 'com_ui_more_options' })[row]);
+
   afterEach(() => {
     mockListed.current = mockProjects;
-    mockProjectsAccess.current = { loaded: true, canUse: true, canCreate: true };
+    mockShared.current = [];
   });
 
-  it('offers to create the first project only to a role that may', () => {
-    mockListed.current = [];
+  it('get rows of their own after the own ones, however many of those there are', () => {
+    mockListed.current = Array.from({ length: 9 }, (_, index) => ({
+      _id: `own-${index}`,
+      name: `Own ${index}`,
+    }));
+    mockShared.current = Array.from({ length: 6 }, (_, index) => ({
+      _id: `team-${index}`,
+      name: `Team ${index}`,
+      owner: 'Olga',
+    }));
     renderSection();
-    expect(screen.getByRole('button', { name: 'com_ui_new_project' })).toBeInTheDocument();
+    expect(rows()).toEqual(
+      ['Own', 'Team'].flatMap((name) => [0, 1, 2, 3, 4].map((index) => `${name} ${index}`)),
+    );
   });
 
-  it('says there are no projects instead of offering one it would refuse', () => {
-    mockListed.current = [];
-    mockProjectsAccess.current = { loaded: true, canUse: true, canCreate: false };
+  it('say that they are shared, and offer nothing that is the owner’s to do', () => {
+    mockListed.current = mockProjects.slice(0, 1);
+    mockShared.current = [
+      { _id: 'team', name: 'Team plan', owner: 'Olga' },
+      { _id: 'nameless', name: 'Nameless', owner: '' },
+    ];
     renderSection();
+    const row = (name: string) => screen.getByRole('button', { name });
+    expect(row('Home')).not.toHaveAccessibleDescription();
+    expect(row('Team plan')).toHaveAccessibleDescription('com_ui_project_shared_by');
+    expect(row('Nameless')).toHaveAccessibleDescription('com_ui_project_shared_with_you');
 
-    expect(screen.queryByRole('button', { name: 'com_ui_new_project' })).not.toBeInTheDocument();
+    open(1);
+    expect(screen.getAllByRole('menuitem').length).toBeGreaterThan(0);
+    expect(screen.queryByRole('menuitem', { name: 'com_ui_delete' })).not.toBeInTheDocument();
+  });
+});
+
+it('offers All projects without a separate create shortcut when the list is empty', () => {
+  mockListed.current = [];
+  try {
+    renderSection();
     expect(screen.getByText('com_ui_no_projects')).toBeInTheDocument();
-  });
-
-  it('keeps listing existing projects', () => {
-    mockProjectsAccess.current = { loaded: true, canUse: true, canCreate: false };
-    renderSection();
-
-    expect(screen.getByText('Home')).toBeInTheDocument();
-  });
+    expect(screen.queryByRole('button', { name: 'com_ui_new_project' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'com_ui_all_projects' })).toBeEnabled();
+  } finally {
+    mockListed.current = mockProjects;
+  }
 });

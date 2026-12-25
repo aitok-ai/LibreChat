@@ -1,12 +1,16 @@
 import { Schema } from 'mongoose';
 import type {
   IArtifactLink,
+  ArtifactSource,
   ArtifactOrigin,
+  ArtifactEmbed,
   IArtifactVersion,
   IArtifactReport,
+  IArtifactConsent,
   ArtifactReport,
   ArtifactStorage,
   IArtifactBlob,
+  ArtifactLive,
   IArtifactFile,
   IArtifact,
 } from '~/types/exhibit';
@@ -15,6 +19,16 @@ export const ARTIFACT_TITLE_MAX_LENGTH = 200;
 export const ARTIFACT_DESCRIPTION_MAX_LENGTH = 2000;
 export const ARTIFACT_LABEL_MAX_LENGTH = 100;
 export const ARTIFACT_REASON_MAX_LENGTH = 200;
+/** The built file that a browser opens first. */
+export const ARTIFACT_BUNDLE_ENTRY = 'index.html';
+
+const artifactSourceSchema: Schema<ArtifactSource> = new Schema<ArtifactSource>(
+  {
+    artifactId: { type: String, required: true },
+    number: { type: Number, required: true },
+  },
+  { _id: false },
+);
 
 export const artifactSchema: Schema<IArtifact> = new Schema<IArtifact>(
   {
@@ -24,9 +38,11 @@ export const artifactSchema: Schema<IArtifact> = new Schema<IArtifact>(
     description: { type: String, maxlength: ARTIFACT_DESCRIPTION_MAX_LENGTH },
     kind: { type: String, enum: ['html', 'react', 'document', 'diagram'], required: true },
     currentVersion: { type: Number, required: true, default: 0 },
+    isLive: { type: Boolean },
     lastNumber: { type: Number, required: true, default: 0 },
     revision: { type: Number, required: true, default: 1 },
     archivedAt: { type: Date },
+    copiedFrom: { type: artifactSourceSchema },
     checkAt: { type: Date },
     deletingAt: { type: Date },
     tenantId: { type: String },
@@ -46,6 +62,7 @@ const artifactFileSchema: Schema<IArtifactFile> = new Schema<IArtifactFile>(
     size: { type: Number, required: true },
     sha256: { type: String, required: true },
     blobId: { type: Schema.Types.ObjectId, ref: 'ArtifactBlob', required: true },
+    built: { type: Boolean },
   },
   { _id: false },
 );
@@ -71,6 +88,27 @@ export const artifactVersionSchema: Schema<IArtifactVersion> = new Schema<IArtif
     entry: { type: String, required: true },
     fileCount: { type: Number, required: true },
     totalSize: { type: Number, required: true },
+    toolchain: { type: String },
+    live: {
+      type: new Schema<ArtifactLive>(
+        { calls: { type: String, required: true }, links: { type: [String], required: true } },
+        { _id: false },
+      ),
+    },
+    embeds: {
+      type: [
+        new Schema<ArtifactEmbed>(
+          {
+            name: { type: String, required: true },
+            artifactId: { type: String, required: true },
+            version: { type: Number },
+            live: { type: Boolean },
+          },
+          { _id: false },
+        ),
+      ],
+      default: undefined,
+    },
     label: { type: String, maxlength: ARTIFACT_LABEL_MAX_LENGTH },
     linkedAt: { type: Date },
     published: { type: Boolean, required: true, default: false },
@@ -206,6 +244,41 @@ artifactReportSchema.index(
 /** Deleting an account. */
 artifactReportSchema.index({ user: 1 });
 artifactReportSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+export const artifactConsentSchema: Schema<IArtifactConsent> = new Schema<IArtifactConsent>(
+  {
+    artifactId: { type: String, required: true },
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    answers: {
+      type: [
+        {
+          _id: false,
+          page: { type: String, required: true },
+          calls: [
+            {
+              _id: false,
+              call: { type: String, required: true },
+              seen: { type: String, required: true },
+              isAllowed: { type: Boolean, required: true },
+            },
+          ],
+          expiresAt: { type: Date, required: true },
+        },
+      ],
+      required: true,
+    },
+    revision: { type: String, required: true },
+    expiresAt: { type: Date, required: true },
+    tenantId: { type: String },
+  },
+  { timestamps: true },
+);
+
+/** Starts with the artifact, so it also finds the rows that go with a deleted one. */
+artifactConsentSchema.index({ artifactId: 1, user: 1, tenantId: 1 }, { unique: true });
+/** Deleting an account. */
+artifactConsentSchema.index({ user: 1 });
+artifactConsentSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 export const artifactLinkSchema: Schema<IArtifactLink> = new Schema<IArtifactLink>(
   {

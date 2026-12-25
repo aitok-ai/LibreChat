@@ -68,11 +68,78 @@ Changes to `origin` and `sweep` take effect after a restart.
 
 - An agent can save, change, read and list artifacts. Each change is a new version, and older ones
   can be opened and restored.
+- Whoever can view an artifact can make a copy of one version, if their role may create artifacts.
+  The copy is theirs and nothing else comes along: no people, no public link, no older versions.
+  Agents do the same with `copy_of`. A copy counts towards `maxPerUser`. Public links and shared
+  chats do not offer it.
 - The panel shows an artifact without access to the network, cookies or storage. Links ask before
-  they open.
+  they open. An artifact page opens no peer connections in browsers that support the
+  `Connection-Allowlist` header: Chrome from version 152 and current Edge. Firefox and Safari
+  ignore it.
 - After a change the agent waits up to three seconds to hear how the artifact displayed for the
   person, so that it can repair errors. If nobody has the artifact open, it is told that nothing is
   known. `exhibits.tools.displayWaitMs: 0` turns the wait off.
+
+## React artifacts
+
+With `exhibits.react.enabled`, agents can also write an artifact as React components. When it is
+saved, its files are built into one page in the sandbox of the Code API, which has no access to the
+network. The result is kept with the version, so opening an artifact never builds anything.
+
+1. Update the Code API to a release whose sandbox has the `artifact-build` program, and set
+   `LIBRECHAT_CODE_BASEURL`.
+2. Update every LibreChat server. An older one cannot show what a newer one has built.
+3. Set `exhibits.react.enabled: true`.
+
+- Only the packages that come with the sandbox can be imported. The agent is told which ones.
+- Files that do not build are not saved. The agent gets the errors, and a person who edits the text
+  is led to the line of each one.
+- A build counts against the code execution limits of the person. `exhibits.react.timeoutMs` ends
+  one that takes too long.
+- The code view shows the files that were written. Everyone else, such as a visitor with a public
+  link or a reader of a shared chat, gets the finished page and not its source code.
+- Builds always run in the deployment's own Code API, also for agents that work on a machine of
+  yours.
+- Turned off, artifacts that were built before still open, and can be renamed, restored and copied.
+
+## Live artifacts
+
+With `exhibits.live.enabled`, a page can read current data: it calls tools of MCP servers when it is
+opened, with the access of the person who looks at it. The data goes to that person's browser and is
+not saved in the artifact. Update every server before turning it on.
+
+- An agent declares the calls of a page when it saves it: the tool, the fixed arguments, and the few
+  values that the page may choose. The page can make no other call. An agent can only declare tools
+  that it has itself. The chat, the share dialog and the page's **Access** button show what was
+  declared.
+- Before a page makes its first call, the person sees every call with its arguments and chooses
+  what to allow. They are asked again when a call changes, when somebody else changes the artifact,
+  and after `consentDays` (90). **Access** takes it back.
+- Only tools that say they only read can be used (`readOnlyHint`), and only if no approval rule of
+  the deployment asks about them or denies them. When a server says nothing about any of its tools,
+  LibreChat cannot tell. Then a page can declare them all the same, but the person is told so and
+  has to tick each one. To rule that out, name the allowed tools in `live.mcp.allow`.
+- A copy keeps the calls of the page it was made from. An agent can only copy such a page if it has
+  the tools itself.
+- A page can use the servers of the person who looks at it, also their own. `live.mcp.allow` limits
+  it to the servers and tools you name there, and `live.mcp.exclude` leaves some out.
+- Servers that need the company sign-in of a person, or values of a chat, do not work yet.
+- Live data is shown in Chrome from version 152 and in current Edge. Other browsers show the page
+  without data and say why, because they cannot keep a page from passing on what it reads. Public
+  links and shared chats never show live data.
+- Every call counts against `callsPerMinute` for one artifact and `callsPerMinuteTotal` for one
+  person. A page that is opened again within `cacheSeconds` uses the results that the browser has.
+
+```yaml
+exhibits:
+  live:
+    enabled: true
+    mcp:
+      allow: # (optional) only these
+        warehouse:
+          tools: [run_report]
+      callsPerMinutePerServer: 600 # (optional) all people together
+```
 
 ## Limits
 
@@ -101,11 +168,29 @@ larger artifact has to be built up over several versions. `librechat.example.yam
 - What a page reports about itself is kept for the person who opened it. Others, and their agents,
   never see it.
 
+## Shared chats
+
+A shared chat names its artifacts and gives away nothing else of them. Whoever shares the chat can
+turn on **Include artifacts** in the dialog. Everyone the chat is shared with can then open each
+artifact at the version the chat shows, with all files of that version, and cannot change it. Of a
+[React artifact](#react-artifacts) they get the finished page without its source code.
+
+- Included are the artifacts that this person may share, up to 50, the newest first. The others
+  stay closed, and the dialog says how many. The right to share is needed for as long as the chat
+  shows the artifact: `interface.artifacts.share` for a chat shared with named people, and
+  `interface.artifacts.public` for one shared with everyone.
+- Readers without an account also need `exhibits.publicLinks.enabled`.
+- An artifact closes within 30 seconds when the chat is no longer shared, when the link is updated
+  without artifacts, or when the artifact is archived or deleted.
+- A later version is not shared by itself. Update the link to share what the chat shows then.
+- Whoever continues a shared chat gets a copy of the chat without its artifacts.
+
 ## Public links
 
 With `exhibits.publicLinks.enabled`, `ALLOW_SHARED_LINKS` and a role that may share with everyone
 (`interface.artifacts.public`), whoever may share an artifact can make a link in its share dialog.
-Anyone with the address sees one version of the artifact, with all its files, without an account.
+Anyone with the address sees one version of the artifact, with all its files, without an account. Of
+a [React artifact](#react-artifacts) that is the finished page without its source code.
 Update every server before turning it on.
 
 - A link shows the version it was made for, or always the newest one. With "always the newest",
@@ -130,4 +215,6 @@ Update every server before turning it on.
 | The panel stays empty, and the browser console names `frame-ancestors` | `origin.frameAncestors` lacks the address LibreChat is opened at                                                  |
 | The panel stays empty, and the browser console names `frame-src`       | `CSP_FRAME_SRC_EXTRA` lacks the address of the artifacts                                                          |
 | `The artifact pages are missing` in the log                            | The client was not built: `npm run frontend`                                                                      |
+| `build_unavailable`, or "cannot be built at the moment"                | The log has lines that start with `[exhibit]`. `LIBRECHAT_CODE_BASEURL`, the release of the Code API's sandbox    |
+| A page says that live data is off, or shows no data                     | `live.enabled`, the browser, and what the line below the page says. **Access** lists what cannot be used          |
 | Agents always hear "pending"                                           | With several servers, chat streams have to be shared through Redis                                                |

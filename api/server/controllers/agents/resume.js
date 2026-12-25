@@ -40,6 +40,7 @@ const {
   getAgentCheckpointer,
   isContentFilterError,
   preflightResumeContent,
+  restoreSubagentContent,
   reportLocatorTraversalFailure,
   getResumeProvenance,
   stampApprovalDecisions,
@@ -52,6 +53,7 @@ const {
   logGenerationResumeFailure,
   isAgentEventRetentionActive,
   resumeAgentEventActor,
+  readCurrentAgentEventSuspension,
   settleAgentEventActorHistoryTurn,
   createAgentEventActionRecorder,
   createAgentEventActorDetachedActionLifecycle,
@@ -70,7 +72,8 @@ const {
   asksEveryUse,
   recoverTurnMessageReference,
   applyForcedRetention,
-  applyDiscordAskMemoryPolicy,
+  applyTurnMemoryPolicy,
+  readMemoryReader,
   applyForcedTemporaryRequest,
   applyResumeRetention,
   announceReply,
@@ -78,6 +81,7 @@ const {
   sendScheduleResumeRejection,
   GENERIC_RESUME_ERROR,
   recordPublicScheduleResumeOutcome,
+  resumedTokenCount,
   resumedTerminalOptions,
   resumedTerminalOutcome,
   resumedTerminalFailure,
@@ -291,14 +295,19 @@ function mergeAttachments(existing, incoming) {
  * otherwise OVERWRITE the row's attachments with only the last segment's. Reading
  * the persisted row and merging keeps every segment's artifacts on the saved message.
  */
-async function resolveAccumulatedAttachments({ client, conversationId, responseMessageId }) {
+async function resolveAccumulatedAttachments({
+  client,
+  userId,
+  conversationId,
+  responseMessageId,
+}) {
   const promises = Array.isArray(client?.artifactPromises) ? client.artifactPromises : [];
   const resolved = promises.length > 0 ? (await Promise.all(promises)).filter(Boolean) : [];
   let existing = [];
   if (responseMessageId) {
     try {
       const [row] = await getMessages(
-        { conversationId, messageId: responseMessageId },
+        { conversationId, messageId: responseMessageId, user: userId },
         'attachments',
       );
       existing = Array.isArray(row?.attachments) ? row.attachments : [];
@@ -378,6 +387,7 @@ async function persistRePauseProgress({
   });
   const attachments = await resolveAccumulatedAttachments({
     client,
+    userId,
     conversationId,
     responseMessageId,
   });
@@ -397,7 +407,10 @@ async function persistRePauseProgress({
     {
       messageId: responseMessageId,
       conversationId,
-      ...(content.length > 0 && { content }),
+      ...(content.length > 0 && {
+        content,
+        ...resumedTokenCount(client, content),
+      }),
       ...(attachments.length > 0 && { attachments }),
       ...(userSubmittedPaths.length > 0 && { userSubmittedPaths }),
       ...(userSubmittedMessageFieldPaths.length > 0 && { userSubmittedMessageFieldPaths }),
@@ -546,6 +559,7 @@ async function finalizeResumedTurn({
     iconURL: meta.iconURL,
     model: meta.model,
     unfinished: persistence.interrupted || preemptIncomplete || stepLimitReached,
+    ...resumedTokenCount(client, content),
     ...client?.metadata,
     ...(stepLimitReached && { finish_reason: Constants.TOOL_CALL_LIMIT_FINISH_REASON }),
     error: false,
@@ -564,6 +578,7 @@ async function finalizeResumedTurn({
   // the final segment's client only holds its own segment's artifacts.
   const attachments = await resolveAccumulatedAttachments({
     client,
+    userId,
     conversationId,
     responseMessageId,
   });
@@ -1104,7 +1119,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
   // is not authoritative: tools inspect this field during client initialization.
   req.observedHistory = { revision: job.metadata.messageHistoryRevision };
   req.body.isTemporary = job.metadata.isTemporary === true;
-  applyDiscordAskMemoryPolicy(req, job.metadata.trigger);
+  applyTurnMemoryPolicy(req, job.metadata.trigger);
   applyForcedTemporaryRequest(req, job.metadata);
   const metaFiles = job.metadata.userMessage?.files;
   if (Array.isArray(metaFiles) && metaFiles.length > 0) {
@@ -1115,7 +1130,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
     if (pausedUserMessageId) {
       try {
         const [row] = await getMessages(
-          { conversationId, messageId: pausedUserMessageId },
+          { conversationId, messageId: pausedUserMessageId, user: userId },
           'files',
         );
         if (Array.isArray(row?.files) && row.files.length > 0) {
@@ -1144,6 +1159,11 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
     );
     const missing = schedule.rejectMissingState(resumeState);
     if (missing) return sendGenerationJson(res, 409, missing, generationProtocolVersion);
+    resumeState = await restoreSubagentContent(
+      resumeState,
+      { messageId: job.metadata.responseMessageId, conversationId, user: userId },
+      getMessages,
+    );
     const batchedAnswer =
       mapped.resumeValue?.answers != null &&
       typeof mapped.resumeValue.answers === 'object' &&
@@ -1190,6 +1210,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
         isTemporary: job.metadata.isTemporary === true,
         checkpointNamespace,
         resolvedAddedAgent: req.resolvedAddedAgent,
+        reader: readMemoryReader(req),
       },
       resumeContentProtectionDependencies,
     );
@@ -1221,7 +1242,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
   // Count the resume against the concurrency limit. The original turn released its slot
   // when it paused, so resuming must re-acquire one — otherwise pausing several turns
   // and resuming them at once would bypass LIMIT_CONCURRENT_MESSAGES.
-  const { allowed } = await checkAndIncrementPendingRequest(userId);
+  const { allowed } = await checkAndIncrementPendingRequest(req);
   if (!allowed) {
     return sendGenerationJson(
       res,
@@ -1259,7 +1280,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
         execution.claimOptions(scheduleResumeOptions),
       );
     } catch (err) {
-      await decrementPendingRequest(userId);
+      await decrementPendingRequest(req);
       logger.error('[ResumeAgentController] Failed to claim scheduled resume capacity', err);
       return sendGenerationJson(
         res,
@@ -1269,7 +1290,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
       );
     }
     if ('conflict' in scheduleClaim) {
-      await decrementPendingRequest(userId);
+      await decrementPendingRequest(req);
       if (scheduleClaim.conflict === 'capacity' || scheduleClaim.conflict === 'overlap') {
         res.set('Retry-After', '1');
         return sendGenerationJson(
@@ -1361,7 +1382,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
         const currentJob = await GenerationJobManager.getJob(streamId).catch(() => null);
         await rollbackUnconsumedScheduleClaim(currentJob);
         await releaseScheduleFence();
-        await decrementPendingRequest(userId);
+        await decrementPendingRequest(req);
         res.set('Retry-After', '1');
         return sendGenerationJson(
           res,
@@ -1380,7 +1401,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
         const currentJob = await GenerationJobManager.getJob(streamId).catch(() => null);
         await rollbackUnconsumedScheduleClaim(currentJob);
         await releaseScheduleFence();
-        await decrementPendingRequest(userId);
+        await decrementPendingRequest(req);
         if (bindingActive) {
           res.set('Retry-After', '1');
         }
@@ -1437,7 +1458,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
         const currentJob = await GenerationJobManager.getJob(streamId).catch(() => null);
         await rollbackUnconsumedScheduleClaim(currentJob);
         await releaseScheduleFence();
-        await decrementPendingRequest(userId);
+        await decrementPendingRequest(req);
         return sendGenerationJson(res, 409, eventActorRejection, generationProtocolVersion);
       }
       /** Missing means this pause was produced by a pre-durable-suspension
@@ -1446,28 +1467,19 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
        * protocol; malformed or stale markers never downgrade to legacy. */
       const suspensionProjection = job.metadata?.agentEventSuspension;
       if (suspensionProjection != null) {
-        const projectionValid =
-          suspensionProjection.version === 1 &&
-          typeof suspensionProjection.suspensionId === 'string' &&
-          suspensionProjection.suspensionId.length > 0 &&
-          Number.isSafeInteger(suspensionProjection.attempt) &&
-          suspensionProjection.attempt >= 0;
-        const actorSnapshot = projectionValid
-          ? await getAgentEventActorSnapshot({
-              user: userId,
-              conversationId,
-              ...(eventBinding?.tenantId == null ? {} : { tenantId: eventBinding.tenantId }),
-            })
-          : undefined;
-        const suspensionRecord = actorSnapshot?.suspension;
-        if (
-          projectionValid &&
-          suspensionRecord?.status === 'pending' &&
-          suspensionRecord.actionId === pendingAction.actionId &&
-          suspensionRecord.jobCreatedAt === job.createdAt &&
-          suspensionRecord.suspension.suspensionId === suspensionProjection.suspensionId &&
-          suspensionRecord.suspension.attempt === suspensionProjection.attempt
-        ) {
+        const current = await readCurrentAgentEventSuspension(
+          {
+            user: userId,
+            conversationId,
+            ...(eventBinding?.tenantId == null ? {} : { tenantId: eventBinding.tenantId }),
+            projection: suspensionProjection,
+            actionId: pendingAction.actionId,
+            jobCreatedAt: job.createdAt,
+          },
+          getAgentEventActorSnapshot,
+        );
+        if (current.ok) {
+          const suspensionRecord = current.value;
           durableEventActorSuspension = suspensionRecord.suspension;
           durableEventActorHandlingGenerationCreatedAt =
             suspensionRecord.handlingGenerationCreatedAt;
@@ -1487,7 +1499,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
             const currentJob = await GenerationJobManager.getJob(streamId).catch(() => null);
             await rollbackUnconsumedScheduleClaim(currentJob);
             await releaseScheduleFence();
-            await decrementPendingRequest(userId);
+            await decrementPendingRequest(req);
             return sendGenerationJson(
               res,
               409,
@@ -1502,16 +1514,9 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
           const currentJob = await GenerationJobManager.getJob(streamId).catch(() => null);
           await rollbackUnconsumedScheduleClaim(currentJob);
           await releaseScheduleFence();
-          await decrementPendingRequest(userId);
-          return sendGenerationJson(
-            res,
-            409,
-            {
-              code: 'EVENT_ACTOR_SUSPENSION_STALE',
-              error: 'This event actor action is no longer current',
-            },
-            generationProtocolVersion,
-          );
+          await decrementPendingRequest(req);
+          const { code, message } = current.error;
+          return sendGenerationJson(res, 409, { code, error: message }, generationProtocolVersion);
         }
       }
       if (
@@ -1522,7 +1527,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
         const currentJob = await GenerationJobManager.getJob(streamId).catch(() => null);
         await rollbackUnconsumedScheduleClaim(currentJob);
         await releaseScheduleFence();
-        await decrementPendingRequest(userId);
+        await decrementPendingRequest(req);
         res.set('Retry-After', '1');
         return sendGenerationJson(
           res,
@@ -1542,12 +1547,12 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
     //
     // The claim runs AFTER the slot increment above but BEFORE the run's own try/finally
     // that releases it, so a store/Redis error here (unlike the clean `!claimed` branch)
-    // would leak the concurrency slot until the counter TTL expires — spuriously 429'ing
+    // would leak the concurrency slot for as long as it is renewed, spuriously 429'ing
     // the user when they retry the still-paused approval. Release the slot on that path too.
     const claimCleanup = {
       rollback: rollbackUnconsumedScheduleClaim,
       releaseFence: releaseScheduleFence,
-      decrementPending: decrementPendingRequest,
+      decrementPending: () => decrementPendingRequest(req),
     };
     if (!(await execution.claimConversation(claimCleanup, sendScheduleRejection))) return;
     const claimJobApproval = () => {
@@ -1561,6 +1566,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
           providerExecutionId,
           providerDrained: true,
           ...(resolvedAskUserQuestion && { resolvedAskUserQuestions }),
+          toolDecisions: req.body.decisions,
           ...(userSubmittedPaths.length > 0 && { userSubmittedPaths }),
           ...(userSubmittedMessageFieldPaths.length > 0 && { userSubmittedMessageFieldPaths }),
         },
@@ -1720,7 +1726,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
       }
     }
     if (!claimed) {
-      await decrementPendingRequest(userId);
+      await decrementPendingRequest(req);
       const currentJob = await GenerationJobManager.getJob(streamId).catch(() => null);
       await rollbackUnconsumedScheduleClaim(currentJob);
       await releaseScheduleFence();
@@ -1756,7 +1762,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
         release: releaseScheduleFence,
         beforeStop: async () => {
           resumeSlotReleased = true;
-          await decrementPendingRequest(userId);
+          await decrementPendingRequest(req);
         },
         stop: stopSchedule,
         prune: (checkpointNamespace) =>
@@ -1793,7 +1799,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
         sendGenerationJson(res, 409, PROJECT_CONTEXT_CHANGED_RESPONSE, generationProtocolVersion);
         await rejectPendingEventActorResume(new Error(PROJECT_CONTEXT_CHANGED_REASON));
         resumeSlotReleased = true;
-        await decrementPendingRequest(userId);
+        await decrementPendingRequest(req);
         await releaseScheduleFence();
         const settlement = execution.settleProjectChange();
         if (settlement) await settlement;
@@ -1954,6 +1960,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
           authoredSkills: job.metadata?.authoredSkills,
           // The branch's earlier skills (captured at pause), re-primed with the paused turn's.
           invokedSkills: job.metadata?.invokedSkills,
+          turnContextPin: job.metadata?.turnContextPin,
           activityPhaseSnapshot: job.metadata?.activityPhaseSnapshot,
           compactionSemanticIndex: job.metadata?.compactionSemanticIndex,
           // An owner's resume keeps following the mode they choose; an unattended run's does not.
@@ -2214,7 +2221,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
         // released it on a re-pause (so a fast /resume isn't 429'd). On a normal finish or
         // error it didn't, so release here. A re-pause re-acquires its own slot next resume.
         if (!resumeSlotReleased && !client?.pendingRequestReleased) {
-          await decrementPendingRequest(userId);
+          await decrementPendingRequest(req);
         }
         if (client) {
           disposeClient(client);

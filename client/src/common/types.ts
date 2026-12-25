@@ -21,13 +21,6 @@ export function isEphemeralAgent(agentId: string | null | undefined): boolean {
   return isEphemeralAgentId(agentId);
 }
 
-export interface ConfigFieldDetail {
-  title: string;
-  description: string;
-  /** Whether the field holds a secret and should be masked (defaults to masked when omitted). */
-  sensitive?: boolean;
-}
-
 export enum STTEndpoints {
   browser = 'browser',
   external = 'external',
@@ -277,12 +270,6 @@ export type TDisplayProps = TText &
   Pick<TAdditionalProps, 'isCreatedByUser' | 'message'> & {
     showCursor?: boolean;
   };
-
-export type TConfigProps = {
-  userKey: string;
-  setUserKey: React.Dispatch<React.SetStateAction<string>>;
-  endpoint: t.EModelEndpoint | string;
-};
 
 export type TDialogProps = {
   open: boolean;

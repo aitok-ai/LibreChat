@@ -39,9 +39,13 @@ type VersionedAgent = Pick<
   | 'end_after_tools'
   | 'hide_sequential_outputs'
   | 'text_only'
+  | 'allow_parameter_overrides'
+  | 'allow_caller_instructions'
   | 'subagents'
   | 'memory_scope'
+  | 'memory_access'
   | 'instructionsPrompt'
+  | 'sdk_runtime'
 > & {
   version?: number;
   actions?: string[];
@@ -116,8 +120,12 @@ export function selectLazySubagentConfig(agent: VersionedAgent): Omit<VersionedA
     end_after_tools,
     hide_sequential_outputs,
     text_only,
+    allow_parameter_overrides,
+    allow_caller_instructions,
     subagents,
     memory_scope,
+    memory_access,
+    sdk_runtime,
     actions,
     mcpServerNames,
   } = agent;
@@ -152,8 +160,13 @@ export function selectLazySubagentConfig(agent: VersionedAgent): Omit<VersionedA
     end_after_tools,
     hide_sequential_outputs,
     text_only,
+    allow_parameter_overrides,
+    allow_caller_instructions,
     subagents,
     memory_scope,
+    /** Left out when there is none, so that the identity of every other agent stays what it was. */
+    memory_access: memory_access ?? undefined,
+    sdk_runtime: sdk_runtime ?? undefined,
     actions,
     mcpServerNames,
   };

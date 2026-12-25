@@ -1,10 +1,15 @@
 import { Redis } from 'ioredis';
+import { randomUUID } from 'node:crypto';
 import type { Document } from 'mongodb';
 import type { Route } from './remote.mts';
+import type { Started } from './chat.mts';
+import type { Stream } from './client.mts';
 import type { Json } from './json.mts';
 import { ask, over, received, Remote, ROUTES } from './remote.mts';
 import { Case, Harness } from './harness.mts';
 import { REDIS_KEY_PREFIX, REDIS_URI } from './server.mts';
+import { A2A, message, states } from './a2a.mts';
+import { Gate } from './timeline.mts';
 import { at, text } from './json.mts';
 import { COUNTED } from './config.mts';
 import { Chat } from './chat.mts';
@@ -86,6 +91,7 @@ const harness = new Harness({
 });
 const remote = new Remote(harness);
 const chat = new Chat(harness);
+const a2a = new A2A(harness);
 
 const perRoute = (route: Route): Scene[] => [
   {
@@ -197,6 +203,40 @@ const SCENES: Scene[] = [
       };
     },
   })),
+  {
+    name: 'chat, after an approval',
+    create: async (run: Case) => {
+      const agent = await run.agent('main', { tools: ['guarded_mcp_plain'] });
+      let started: Started;
+      let stream: Stream;
+      let paused: unknown;
+      return {
+        /* The run up to its pause is not counted. */
+        before: async () => {
+          const call = { name: 'guarded_mcp_plain', args: { value: 'one' } };
+          run.script('main', { tools: [call] }, { text: ['Done'] });
+          started = await chat.start(chat.turn(agent, 'Use the tool'));
+          stream = await chat.follow(started);
+          paused = at((await chat.paused(started)).body, 'pendingAction');
+          return {};
+        },
+        request: async () => {
+          const call = text(paused, 'payload', 'action_requests', 0, 'tool_call_id');
+          const resumed = await chat.resume({
+            conversationId: started.conversation,
+            generationCreatedAt: started.createdAt,
+            agent_id: agent,
+            endpoint: 'agents',
+            actionId: text(paused, 'actionId'),
+            decisions: [{ tool_call_id: call, decision: 'approve' }],
+          });
+          await stream.ended;
+          while (!(await chat.idle())) await pause(50);
+          return resumed;
+        },
+      };
+    },
+  },
   ...[false, true].map((tool) => ({
     name: `responses, background${tool ? ', MCP tool' : ''}`,
     create: async (run: Case) => {
@@ -212,6 +252,25 @@ const SCENES: Scene[] = [
           const responses = harness.store.db.collection('storedresponses');
           while (!over(await responses.findOne({ responseId: id }))) await pause(50);
           return accepted.body;
+        },
+      };
+    },
+  })),
+  ...[0, 5, 15].map((seconds) => ({
+    name: `A2A${seconds ? `, streamed for ${seconds} s` : ', plain'}`,
+    create: async (run: Case) => {
+      const agent = await run.agent('main');
+      return {
+        request: async () => {
+          const hold = seconds ? new Gate() : undefined;
+          run.script('main', { text: ['Done'], hold });
+          const sent = message(randomUUID(), 'Hi');
+          if (!hold) return a2a.call(agent, 'SendMessage', sent);
+          const stream = await a2a.open(agent, 'SendStreamingMessage', sent);
+          await pause(seconds * 1000);
+          hold.open();
+          await stream.ended;
+          return states(stream);
         },
       };
     },

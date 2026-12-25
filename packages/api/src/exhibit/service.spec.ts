@@ -32,6 +32,8 @@ import type {
 } from './service';
 import type { HasCapabilityFn } from '~/middleware/capabilities';
 import type { ArtifactStorageStrategy } from './store';
+import type { ArtifactBuilder } from './builder';
+import type { ViewLinks } from './origin';
 import { createArtifactService, exhibitCapabilities } from './service';
 import { ContentFilterError } from '~/middleware/contentFilter';
 import { createArtifactHandlers } from './handlers';
@@ -57,7 +59,25 @@ let grantPermission: jest.Mock<
 >;
 
 const managers = new Set<string>();
+/** The program of the Code API, reduced to a script that holds its sources. */
+const build = jest.fn<ReturnType<ArtifactBuilder['build']>, Parameters<ArtifactBuilder['build']>>(
+  async (_caller, { files }) => ({
+    ok: true,
+    value: {
+      toolchain: 'tools-1',
+      files: [
+        { path: 'index.html', content: '<div id="root"></div>' },
+        { path: 'index.js', content: files.map(({ path, content }) => path + content).join('|') },
+        ...files.filter(({ content }) => typeof content !== 'string'),
+      ],
+    },
+  }),
+);
 const errors = jest.fn();
+const links = jest.fn<ReturnType<ViewLinks>, Parameters<ViewLinks>>(({ artifactId, version }) => ({
+  url: `https://view.example/${artifactId}/${version}`,
+  expiresAt: new Date('2027-01-01'),
+}));
 const onDisk = (filepath: string) => path.join(root, filepath.replace('/uploads/', ''));
 
 /** The local file strategy, reduced to what a store needs, on a real directory. */
@@ -117,13 +137,11 @@ beforeAll(async () => {
       getStrategyFunctions: () => disk,
     }),
     check: createArtifactAccess({ db, hasCapability }),
+    builder: { build },
   });
   const { requireEnabled, ...handlers } = createArtifactHandlers({
     logger: { error: errors },
-    links: ({ artifactId, version }) => ({
-      url: `https://view.example/${artifactId}/${version}`,
-      expiresAt: new Date('2027-01-01'),
-    }),
+    links,
     service,
   });
 
@@ -149,6 +167,7 @@ beforeAll(async () => {
   router.get('/:id', on(handlers.get));
   router.patch('/:id', on(handlers.update));
   router.delete('/:id', on(handlers.remove));
+  router.post('/:id/copy', on(handlers.copy));
   router.post('/:id/archive', on(handlers.archive));
   router.delete('/:id/archive', on(handlers.unarchive));
   router.get('/:id/versions', on(handlers.listVersions));
@@ -202,6 +221,20 @@ async function create(user: string, body: object = page(), tenant?: string) {
 }
 
 describe('what a signed-in client is told', () => {
+  it('has what the browser goes by for live data, only while that is on', () => {
+    const told = (live: object) =>
+      exhibitCapabilities({
+        ...config,
+        exhibits: exhibitsConfigSchema.parse({ enabled: true, live }),
+      }).exhibitsLive;
+    expect(told({ enabled: false, cacheSeconds: 5 })).toBeUndefined();
+    expect(told({ enabled: true })).toEqual({ cacheSeconds: 60, minRefreshSeconds: 60 });
+    expect(told({ enabled: true, cacheSeconds: 0, minRefreshSeconds: 30 })).toEqual({
+      cacheSeconds: 0,
+      minRefreshSeconds: 30,
+    });
+  });
+
   it('gives the largest file in bytes with the library, and nothing without it', () => {
     const on = (settings: object): AppConfig => ({
       ...config,
@@ -840,12 +873,12 @@ describe('limits', () => {
   });
 });
 
-describe('content filters', () => {
-  const secret = 'zebra-4711';
-  const rule = {
-    pii: { customPatterns: [{ id: 'key', label: 'test key', regex: 'zebra-[0-9]+' }] },
-  };
+const secret = 'zebra-4711';
+const rule = {
+  pii: { customPatterns: [{ id: 'key', label: 'test key', regex: 'zebra-[0-9]+' }] },
+};
 
+describe('content filters', () => {
   it('applies the rules for files to everything a user stores', async () => {
     const user = newUser();
     const { url } = await create(user);
@@ -891,6 +924,279 @@ describe('content filters', () => {
       expect(response.body.error).toBe('content_filter_uninspectable');
     }
     await create(user);
+  });
+});
+
+describe('copies', () => {
+  const LARGE = 'large '.repeat(20 * KB);
+  const files = [
+    text('index.html', 'first'),
+    text('large.txt', LARGE),
+    { path: 'logo.png', content: PNG.toString('base64'), encoding: 'base64' as const },
+    text('z/again.txt', 'first'),
+  ];
+  const read = async (user: string, url: string, number: number, path: string) => {
+    const response = await call(user, 'get', `${url}/versions/${number}/files/${path}`);
+    expect(response.status).toBe(200);
+    return Buffer.from(response.body);
+  };
+  const shared = async (role = AccessRoleIds.ARTIFACT_VIEWER) => {
+    const [owner, reader] = [newUser(), newUser()];
+    const body = { ...page(files), description: 'Numbers', entry: 'index.html' };
+    const source = await create(owner, body);
+    await grant(reader, source.artifact._id, role);
+    return { owner, reader, ...source };
+  };
+
+  /** Dropping the database took the unique indexes along, and they are what recognises a repeat. */
+  beforeEach(() =>
+    Promise.all([
+      mongoose.models.Artifact.createIndexes(),
+      mongoose.models.ArtifactVersion.createIndexes(),
+    ]),
+  );
+
+  it('gives a reader the files of one version as an artifact of their own, and nothing else', async () => {
+    const { owner, reader, url, artifact } = await shared();
+    await call(owner, 'patch', `${url}/versions/1`, { label: 'Final' });
+    await call(owner, 'post', `${url}/versions`, {
+      baseVersion: 1,
+      files: [text('index.html', 'second')],
+    });
+    const response = await call(reader, 'post', `${url}/copy`, { version: 1, title: 'Mine' });
+    expect(response.status).toBe(201);
+    const made: TArtifactDetail = response.body;
+    const copy = `/${made.artifact.artifactId}`;
+    expect(made.artifact).toMatchObject({
+      title: 'Mine',
+      kind: 'html',
+      author: reader,
+      permissions: 15,
+      currentVersion: 1,
+      description: 'Numbers',
+    });
+    expect(made.version).toMatchObject({ number: 1, entry: 'index.html', fileCount: 4 });
+    expect(made.version).not.toHaveProperty('label');
+    expect(JSON.stringify(made)).not.toContain(artifact.artifactId);
+    expect(`${await read(reader, copy, 1, 'index.html')}`).toBe('first');
+    expect(`${await read(reader, copy, 1, 'z/again.txt')}`).toBe('first');
+    expect(`${await read(reader, copy, 1, 'large.txt')}`).toBe(LARGE);
+    expect(await read(reader, copy, 1, 'logo.png')).toEqual(PNG);
+
+    expect((await call(reader, 'get', `${copy}/versions`)).body.data).toHaveLength(1);
+    expect((await call(owner, 'get', copy)).status).toBe(404);
+    const grants = await db.findEntriesByResource(ResourceType.ARTIFACT, made.artifact._id);
+    expect(grants.map(({ principalId }) => `${principalId}`)).toEqual([reader]);
+    expect(await db.getArtifactLink(made.artifact.artifactId)).toBeNull();
+    expect((await call(owner, 'get', url)).body.artifact).toMatchObject({ currentVersion: 2 });
+  });
+
+  it('outlives its source and has the title of the source when it is given none', async () => {
+    const { owner, reader, url } = await shared();
+    const { body } = await call(reader, 'post', `${url}/copy`, { version: 1 });
+    expect(body.artifact.title).toBe('Report');
+    expect((await call(owner, 'delete', url)).status).toBe(204);
+    const copy = `/${body.artifact.artifactId}`;
+    expect(`${await read(reader, copy, 1, 'large.txt')}`).toBe(LARGE);
+    expect(await read(reader, copy, 1, 'logo.png')).toEqual(PNG);
+  });
+
+  it('refuses without saying whether there is an artifact, and names a version that is gone', async () => {
+    const { reader, url } = await shared();
+    const [stranger, manager] = [newUser(), newUser()];
+    managers.add(manager);
+    for (const user of [stranger, manager]) {
+      const refused = await call(user, 'post', `${url}/copy`, { version: 1 });
+      expect([refused.status, refused.body]).toEqual([404, notFound]);
+    }
+    const missing = await call(stranger, 'post', '/artifact_none/copy', { version: 1 });
+    expect([missing.status, missing.body]).toEqual([404, notFound]);
+    const pruned = await call(reader, 'post', `${url}/copy`, { version: 7 });
+    expect([pruned.status, pruned.body]).toEqual([404, { error: { code: 'version_not_found' } }]);
+    for (const body of [{}, { version: 0 }, { version: 'live' }, { version: 1, key: '' }]) {
+      expect((await call(reader, 'post', `${url}/copy`, body)).status).toBe(400);
+    }
+    expect(await mongoose.models.Artifact.countDocuments()).toBe(1);
+  });
+
+  it('keeps tenants apart', async () => {
+    const [owner, reader] = [newUser(), newUser()];
+    const { url, artifact } = await create(owner, page(), 'one');
+    await tenantStorage.run({ tenantId: 'one' }, () =>
+      grant(reader, artifact._id, AccessRoleIds.ARTIFACT_VIEWER),
+    );
+    const body = { version: 1 };
+    expect((await call(reader, 'post', `${url}/copy`, body, 'two')).status).toBe(404);
+    expect((await call(reader, 'post', `${url}/copy`, body, 'one')).status).toBe(201);
+  });
+
+  it('makes one copy of a request that is sent twice, and one for each person', async () => {
+    const { owner, reader, url } = await shared();
+    settings = { maxPerUser: 1 };
+    const body = { version: 1, key: 'click' };
+    const sent = await Promise.all([1, 2].map(() => call(reader, 'post', `${url}/copy`, body)));
+    const late = await call(reader, 'post', `${url}/copy`, body);
+    const ids = [...sent, late].map((response) => response.body.artifact?.artifactId);
+    expect(ids).toEqual([expect.any(String), ids[0], ids[0]]);
+    expect(await db.countArtifacts(reader)).toBe(1);
+
+    settings = {};
+    const others = [
+      await call(owner, 'post', `${url}/copy`, body),
+      await call(reader, 'post', `${url}/copy`, { ...body, key: 'again' }),
+    ];
+    expect(new Set([ids[0], ...others.map((r) => r.body.artifact.artifactId)]).size).toBe(3);
+  });
+
+  it('gives the copy of a repeated request when its version is gone, but not without access', async () => {
+    const { owner, reader, url, artifact } = await shared();
+    const body = { version: 1, key: 'click' };
+    const first = await call(reader, 'post', `${url}/copy`, body);
+    settings = { maxVersions: 1 };
+    const files = [text('index.html', 'second')];
+    await call(owner, 'post', `${url}/versions`, { baseVersion: 1, files });
+    disk.getDownloadStream.mockClear();
+    const again = await call(reader, 'post', `${url}/copy`, body);
+    expect(again.status).toBe(first.status);
+    expect(again.body.artifact.artifactId).toBe(first.body.artifact.artifactId);
+    expect(disk.getDownloadStream).not.toHaveBeenCalled();
+    const other = await call(reader, 'post', `${url}/copy`, { ...body, key: 'other' });
+    expect(other.body).toEqual({ error: { code: 'version_not_found' } });
+
+    await db.revokePermission({
+      principalType: PrincipalType.USER,
+      principalId: reader,
+      resourceType: ResourceType.ARTIFACT,
+      resourceId: artifact._id,
+    });
+    expect((await call(reader, 'post', `${url}/copy`, body)).status).toBe(404);
+  });
+
+  it('says that the version is gone when it is pruned while it is copied', async () => {
+    const { owner, reader, url } = await shared();
+    settings = { maxVersions: 1 };
+    disk.getDownloadStream.mockImplementationOnce(async () => {
+      const files = [text('index.html', 'second')];
+      await call(owner, 'post', `${url}/versions`, { baseVersion: 1, files });
+      throw new Error('gone');
+    });
+    const gone = await call(reader, 'post', `${url}/copy`, { version: 1 });
+    expect([gone.status, gone.body]).toEqual([404, { error: { code: 'version_not_found' } }]);
+  });
+
+  it('counts towards the limits of the person, before it loads anything', async () => {
+    const { reader, url } = await shared();
+    disk.getDownloadStream.mockClear();
+    /** Rules have to look at every file, and a copy that cannot be made is not worth that. */
+    filters = {
+      files: { pii: { customPatterns: [{ id: 'key', label: 'test key', regex: 'zebra-[0-9]+' }] } },
+    };
+    settings = { maxPerUser: 0 };
+    const full = await call(reader, 'post', `${url}/copy`, { version: 1 });
+    expect([full.status, full.body]).toEqual([403, { error: { code: 'artifact_limit' } }]);
+    settings = { fileSizeLimit: 1 / 64 };
+    const large = await call(reader, 'post', `${url}/copy`, { version: 1 });
+    expect([large.status, large.body.error.code]).toEqual([413, 'file_too_large']);
+    settings = { maxFiles: 2 };
+    const many = await call(reader, 'post', `${url}/copy`, { version: 1 });
+    expect(many.body.error.code).toBe('too_many_files');
+    expect(disk.getDownloadStream).not.toHaveBeenCalled();
+    expect(await db.countArtifacts(reader)).toBe(0);
+  });
+
+  it('loads no more files at a time than it may store', async () => {
+    const [owner, reader] = [newUser(), newUser()];
+    const many = ['a', 'b', 'c', 'd'].map((name) => text(name, `${name}${LARGE}`));
+    const { url, artifact } = await create(owner, page([text('index.html'), ...many]));
+    await grant(reader, artifact._id, AccessRoleIds.ARTIFACT_VIEWER);
+    settings = { uploadConcurrency: 2 };
+    let [held, most] = [0, 0];
+    disk.getDownloadStream.mockImplementation(async (_req, filepath) => {
+      most = Math.max(most, ++held);
+      return createReadStream(onDisk(filepath));
+    });
+    const save = disk.saveBuffer.getMockImplementation();
+    disk.saveBuffer.mockImplementation(async (params) => {
+      const saved = await save?.(params);
+      held--;
+      return saved ?? '';
+    });
+    try {
+      expect((await call(reader, 'post', `${url}/copy`, { version: 1 })).status).toBe(201);
+      expect([held, most]).toEqual([0, 2]);
+    } finally {
+      disk.getDownloadStream.mockImplementation(async (_req, filepath) =>
+        createReadStream(onDisk(filepath)),
+      );
+      if (save) {
+        disk.saveBuffer.mockImplementation(save);
+      }
+    }
+  });
+
+  it('applies the content rules of the person who copies, also to large files', async () => {
+    const secret = 'zebra-4711';
+    const pii = { customPatterns: [{ id: 'key', label: 'test key', regex: 'zebra-[0-9]+' }] };
+    const [owner, reader] = [newUser(), newUser()];
+    const bodies = [
+      page([text('index.html', secret)]),
+      page([text('index.html'), text('large.txt', `${LARGE}${secret}`)]),
+      { ...page(), description: secret },
+      { ...page(), title: secret },
+    ];
+    for (const body of bodies) {
+      filters = undefined;
+      const { url, artifact } = await create(owner, body);
+      await grant(reader, artifact._id, AccessRoleIds.ARTIFACT_VIEWER);
+      filters = { files: { pii } };
+      const refused = await call(reader, 'post', `${url}/copy`, { version: 1 });
+      expect([refused.status, refused.body.error]).toEqual([400, 'content_filter_block']);
+      expect(JSON.stringify(refused.body)).not.toContain(secret);
+    }
+    expect(await db.countArtifacts(reader)).toBe(0);
+  });
+
+  it('is not found when the source is deleted while it is copied, and an outage stays an error', async () => {
+    const { owner, reader, url } = await shared();
+    disk.getDownloadStream.mockRejectedValueOnce(new Error('down'));
+    expect((await call(reader, 'post', `${url}/copy`, { version: 1 })).status).toBe(500);
+
+    disk.getDownloadStream.mockImplementationOnce(async () => {
+      await call(owner, 'delete', url);
+      throw new Error('gone');
+    });
+    const gone = await call(reader, 'post', `${url}/copy`, { version: 1 });
+    expect([gone.status, gone.body]).toEqual([404, notFound]);
+    expect(await db.countArtifacts(reader)).toBe(0);
+  });
+
+  it('names its source only to whoever made it, and only while they may see that', async () => {
+    const { owner, reader, url, artifact } = await shared();
+    const { body } = await call(reader, 'post', `${url}/copy`, { version: 1, title: 'Mine' });
+    const copy = `/${body.artifact.artifactId}`;
+    const friend = newUser();
+    await grant(friend, body.artifact._id, AccessRoleIds.ARTIFACT_VIEWER);
+    await grant(friend, artifact._id, AccessRoleIds.ARTIFACT_VIEWER);
+    const seen = async (user: string) => (await call(user, 'get', copy)).body;
+    expect((await seen(reader)).source).toEqual({
+      artifactId: artifact.artifactId,
+      title: 'Report',
+    });
+    expect(JSON.stringify(await seen(friend))).not.toContain(artifact.artifactId);
+    expect((await call(reader, 'get', url)).body).not.toHaveProperty('source');
+
+    const revoked = await db.revokePermission({
+      principalType: PrincipalType.USER,
+      principalId: reader,
+      resourceType: ResourceType.ARTIFACT,
+      resourceId: artifact._id,
+    });
+    expect(revoked).toBe(1);
+    const after = await seen(reader);
+    expect(after.artifact.title).toBe('Mine');
+    expect(JSON.stringify(after)).not.toContain(artifact.artifactId);
+    await call(owner, 'delete', url);
+    expect((await seen(reader)).artifact.title).toBe('Mine');
   });
 });
 
@@ -1103,5 +1409,390 @@ describe('calls of a model', () => {
       await mongoose.models.ArtifactBlob.deleteMany({});
       await expect(opened.read(['index.html'])).rejects.toThrow('missing');
     });
+  });
+});
+
+describe('artifacts that are built', () => {
+  const sources = [text('App.tsx', '<h1/>'), text('data.json', '[1]')];
+  const react = (files: TArtifactFileInput[] = sources) => ({
+    title: 'Dashboard',
+    kind: 'react',
+    files,
+  });
+  const saved = () => mongoose.models.ArtifactVersion.countDocuments();
+  /** The script that a browser gets. */
+  const scriptOf = async (artifactId: string, version: number) => {
+    const served = await db.getServedArtifact({ artifactId, version });
+    const script = served?.files.find(({ path }) => path === 'index.js');
+    const content = script && (await db.getServedContent(artifactId, script));
+    return content && 'content' in content ? content.content : undefined;
+  };
+
+  beforeEach(() => {
+    settings = { react: { enabled: true } };
+  });
+
+  it('shows people the sources and browsers what was built from them', async () => {
+    const user = newUser();
+    const { artifact, version, url } = await create(user, react());
+    expect(version).toMatchObject({ entry: 'App.tsx', fileCount: 2 });
+    expect(version.files.map(({ path }) => path)).toEqual(['App.tsx', 'data.json']);
+    expect((await call(user, 'get', `${url}/versions/1/files/index.js`)).status).toBe(404);
+    expect((await call(user, 'get', `${url}/versions/1/files/App.tsx`)).status).toBe(200);
+    expect(await scriptOf(artifact.artifactId, 1)).toBe('App.tsx<h1/>|data.json[1]');
+    const [caller] = build.mock.calls[0];
+    expect(caller.user.id).toBe(user);
+  });
+
+  it('builds an edit from all sources, large and binary ones included', async () => {
+    const user = newUser();
+    const large = 'x'.repeat(70 * KB);
+    const logo = { path: 'logo.png', content: PNG.toString('base64'), encoding: 'base64' as const };
+    const { url } = await create(user, react([...sources, text('big.ts', large), logo]));
+    const edited = await call(user, 'post', `${url}/versions`, {
+      baseVersion: 1,
+      files: [text('App.tsx', '<h2/>')],
+    });
+    expect(edited.status).toBe(201);
+    const [, { files }] = build.mock.calls[1];
+    const sent = new Map(files.map(({ path, content }) => [path, content.toString()]));
+    expect(sent.get('App.tsx')).toBe('<h2/>');
+    expect(sent.get('data.json')).toBe('[1]');
+    expect(sent.get('big.ts')).toBe(large);
+    expect(files.find(({ path }) => path === 'logo.png')?.content).toEqual(PNG);
+  });
+
+  it('takes what was built along when a version is restored or copied', async () => {
+    const user = newUser();
+    const { artifact, url } = await create(user, react());
+    await call(user, 'post', `${url}/versions`, {
+      baseVersion: 1,
+      files: [text('App.tsx', '<h2/>')],
+    });
+    build.mockClear();
+    const restored = await call(user, 'post', `${url}/versions`, { baseVersion: 2, from: 1 });
+    expect(restored.status).toBe(201);
+    expect(await scriptOf(artifact.artifactId, 3)).toBe('App.tsx<h1/>|data.json[1]');
+
+    const copied = await call(user, 'post', `${url}/copy`, { version: 2 });
+    expect(copied.body.version.files).toHaveLength(2);
+    expect(await scriptOf(copied.body.artifact.artifactId, 1)).toBe('App.tsx<h2/>|data.json[1]');
+    expect(build).not.toHaveBeenCalled();
+  });
+
+  it('saves nothing when the sources do not build, and says why', async () => {
+    const errors = [{ code: 'syntax', message: 'Unexpected }', path: 'App.tsx', line: 1 }];
+    build.mockResolvedValueOnce({ ok: false, error: { code: 'build_failed', errors } });
+    const refused = await call(newUser(), 'post', '', react());
+    expect(refused.status).toBe(422);
+    expect(refused.body).toEqual({ error: { code: 'build_failed', errors } });
+    expect(await saved()).toBe(0);
+    expect(await mongoose.models.Artifact.countDocuments()).toBe(0);
+  });
+
+  it('answers that it cannot build while this is off, and keeps old versions on show', async () => {
+    const user = newUser();
+    const { artifact, url } = await create(user, react());
+    settings = {};
+    build.mockClear();
+    const refused = await call(user, 'post', '', react());
+    expect(refused.status).toBe(503);
+    expect(refused.body).toEqual({ error: { code: 'build_unavailable' } });
+    const renamed = await call(user, 'post', `${url}/versions`, { baseVersion: 1, title: 'New' });
+    expect(renamed.status).toBe(201);
+    expect(build).not.toHaveBeenCalled();
+    expect(await scriptOf(artifact.artifactId, 2)).toBe('App.tsx<h1/>|data.json[1]');
+  });
+
+  it('builds nothing for a person without access, or one who has no room', async () => {
+    const { url } = await create(newUser(), react());
+    build.mockClear();
+    const change = { baseVersion: 1, files: [text('App.tsx', '')] };
+    expect((await call(newUser(), 'post', `${url}/versions`, change)).status).toBe(404);
+    settings = { react: { enabled: true }, maxPerUser: 0 };
+    expect((await call(newUser(), 'post', '', react())).status).toBe(403);
+    expect(build).not.toHaveBeenCalled();
+  });
+});
+
+describe('artifacts that a page shows', () => {
+  const shop = text('index.html', '<a href="https://example.com/shop">Shop</a>');
+  const publish = (user: string, url: string, body: object) =>
+    call(user, 'post', `${url}/versions`, body);
+  const served = async (url: string, version: number) =>
+    db.getServedArtifact({ artifactId: url.slice(1), version });
+  let user: string;
+  let artifact: string;
+
+  beforeEach(async () => {
+    settings = { embeds: { enabled: true }, live: { enabled: true } };
+    user = newUser();
+    artifact = (await create(user)).artifact.artifactId;
+  });
+
+  it('stay with a version until they are changed, and go along into a copy', async () => {
+    const embeds = { sales: { artifact, version: 1 }, news: { artifact, version: 'newest' } };
+    const { version, url } = await create(user, { ...page(), embeds });
+    expect(version.embeds).toEqual(embeds);
+    expect(version.live).toBeUndefined();
+    const second = await publish(user, url, { baseVersion: 1, files: [shop] });
+    expect(second.body.version.embeds).toEqual(embeds);
+    const fewer = { news: embeds.news };
+    const third = await publish(user, url, { baseVersion: 2, embeds: fewer });
+    expect(third.body.version.embeds).toEqual(fewer);
+    const none = await publish(user, url, { baseVersion: 3, embeds: null });
+    expect(none.body.version.embeds).toBeUndefined();
+    const back = await publish(user, url, { baseVersion: 4, from: 1 });
+    expect(back.body.version.embeds).toEqual(embeds);
+    const { data } = (await call(user, 'get', `${url}/versions`)).body;
+    expect(JSON.stringify(data)).not.toContain(artifact);
+    const copied = await call(user, 'post', `${url}/copy`, { version: 1 });
+    expect(copied.body.version.embeds).toEqual(embeds);
+  });
+
+  it('make the page a live one for as long as one of them may be live', async () => {
+    const live = { sales: { artifact, version: 1, live: true } };
+    const { version, url } = await create(user, { ...page([shop]), embeds: live });
+    expect(version).toMatchObject({ embeds: live, live: { calls: {} } });
+    expect((await served(url, 1))?.live?.links).toEqual(['https://example.com/shop']);
+    const kept = await publish(user, url, { baseVersion: 1, live: null });
+    expect(kept.body.version.live).toEqual({ calls: {} });
+    const still = { sales: { artifact, version: 1 } };
+    const changed = await publish(user, url, { baseVersion: 2, embeds: still });
+    expect(changed.body.version.live).toBeUndefined();
+    expect((await served(url, 3))?.live).toBeUndefined();
+
+    settings = { embeds: { enabled: true } };
+    const refused = { error: { code: 'live_disabled' } };
+    expect((await call(user, 'post', '', { ...page(), embeds: live })).body).toEqual(refused);
+    expect((await publish(user, url, { baseVersion: 3, embeds: live })).body).toEqual(refused);
+    /** Also where the page has one already, which itself may stay. */
+    const more = { ...live, second: live.sales };
+    const from = { baseVersion: 3, from: 1 };
+    expect((await publish(user, url, { ...from, embeds: more })).body).toEqual(refused);
+    expect((await publish(user, url, { ...from, embeds: live })).status).toBe(201);
+  });
+
+  it('are ones that the author can open, but only those that change are looked at', async () => {
+    const other = newUser();
+    const { artifactId } = (await create(other)).artifact;
+    const resource = String((await db.getArtifact(artifactId))?._id);
+    const embeds = { sales: { artifact: artifactId, version: 1 } };
+    const refusedFor = (name: string) => ({
+      error: {
+        code: 'invalid_embeds',
+        errors: [
+          {
+            code: 'invalid_embed',
+            message: `embeds.${name}: there is no such artifact or version, or you may not open it`,
+          },
+        ],
+      },
+    });
+    const ways = [
+      embeds.sales,
+      { artifact, version: 9 },
+      { artifact: `artifact_${'x'.repeat(21)}`, version: 'newest' },
+    ];
+    for (const sales of ways) {
+      const refused = await call(user, 'post', '', { ...page(), embeds: { sales } });
+      expect([refused.status, refused.body]).toEqual([400, refusedFor('sales')]);
+    }
+    await grant(user, resource, AccessRoleIds.ARTIFACT_VIEWER);
+    const { url } = await create(user, { ...page(), embeds });
+    await db.deleteAclEntries({ resourceType: ResourceType.ARTIFACT, resourceId: resource });
+    const more = { ...embeds, own: { artifact, version: 1 } };
+    expect((await publish(user, url, { baseVersion: 1, embeds: more })).status).toBe(201);
+    const moved = { sales: { ...embeds.sales, version: 'newest' } };
+    const refused = await publish(user, url, { baseVersion: 2, embeds: moved });
+    expect(refused.body).toEqual(refusedFor('sales'));
+  });
+
+  it('are off unless they are switched on, and stay with versions that have some', async () => {
+    const embeds = { sales: { artifact, version: 1 } };
+    const { url } = await create(user, { ...page(), embeds });
+    settings = {};
+    const refused = await call(user, 'post', '', { ...page(), embeds });
+    expect([refused.status, refused.body]).toEqual([403, { error: { code: 'embeds_disabled' } }]);
+    const edited = await publish(user, url, { baseVersion: 1, files: [shop] });
+    expect(edited.body.version.embeds).toEqual(embeds);
+    expect((await publish(user, url, { baseVersion: 2, embeds: null })).status).toBe(201);
+  });
+
+  it('are refused with the place of each mistake', async () => {
+    settings = { embeds: { enabled: true, maxPerPage: 2 } };
+    const one = { artifact, version: 1 };
+    const document = { title: 'Text', kind: 'document', files: [text('a.md')] };
+    const wrong: [object, unknown, string][] = [
+      [page(), { sales: { artifact: 'https://example.com', version: 1 } }, 'embeds.sales.artifact'],
+      [page(), { sales: { artifact, version: 0 } }, 'embeds.sales.version'],
+      [page(), { sales: { artifact } }, 'embeds.sales.version'],
+      [page(), { sales: { ...one, url: 'x' } }, 'embeds.sales'],
+      [page(), { '../view': one }, 'embeds.../view'],
+      [page(), 'sales', 'embeds'],
+      [page(), { a: one, b: one, c: one }, 'more than 2'],
+      [document, { sales: one }, 'html or react'],
+    ];
+    for (const [body, embeds, message] of wrong) {
+      const refused = await call(user, 'post', '', { ...body, embeds });
+      expect(refused.status).toBe(400);
+      expect(refused.body.error).toMatchObject({
+        code: 'invalid_embeds',
+        errors: [{ code: 'invalid_embed', message: expect.stringContaining(message) }],
+      });
+    }
+  });
+});
+
+describe('live artifacts', () => {
+  const live = {
+    calls: {
+      sales: {
+        server: 'warehouse',
+        tool: 'run_report',
+        arguments: { 'report.name': 'sales' },
+        params: { region: { type: 'enum', values: ['EU', 'US'] } },
+      },
+    },
+  };
+  const linked = (url: string) => `<a href="${url}">Shop</a>`;
+  const shop = text('index.html', linked('https://example.com/shop'));
+  const liveUrl = (url: string) => `${url}/versions`;
+  /** What the server of the artifact pages gets. */
+  const servedLive = async (url: string, version: number) => {
+    const served = await db.getServedArtifact({ artifactId: url.slice(1), version });
+    return served?.live && { links: served.live.links };
+  };
+
+  beforeEach(() => {
+    settings = { live: { enabled: true }, react: { enabled: true } };
+  });
+
+  it('keeps the calls with a version, and finds the links in its files', async () => {
+    const user = newUser();
+    const { version, url } = await create(user, { ...page([shop]), live });
+    expect(version.live).toEqual(live);
+    expect((await call(user, 'get', url)).body.version.live).toEqual(live);
+    expect(await servedLive(url, 1)).toEqual({ links: ['https://example.com/shop'] });
+    await call(user, 'get', `${url}/versions/1/view`);
+    expect(links.mock.lastCall?.[0]).toMatchObject({ version: 1, live: true });
+  });
+
+  it('hands them on to the next version, with the links of all its files', async () => {
+    const user = newUser();
+    const large = text('big.js', `// https://example.com/big\n${'x'.repeat(70 * KB)}`);
+    const { url } = await create(user, { ...page([shop, large]), live });
+    const second = await call(user, 'post', liveUrl(url), {
+      baseVersion: 1,
+      files: [text('index.html', linked('https://example.com/new'))],
+    });
+    expect(second.body.version.live).toEqual(live);
+    expect(await servedLive(url, 2)).toEqual({
+      links: ['https://example.com/big', 'https://example.com/new'],
+    });
+  });
+
+  it('changes or drops them only with a new version, and brings them back with an old one', async () => {
+    const user = newUser();
+    const { url } = await create(user, { ...page([shop]), live });
+    const [other] = Object.values(live.calls);
+    const changed = { calls: { other } };
+    const publish = (body: object) => call(user, 'post', liveUrl(url), body);
+    expect((await publish({ baseVersion: 1, live: changed })).body.version.live).toEqual(changed);
+    expect((await publish({ baseVersion: 2, live: null })).body.version.live).toBeUndefined();
+    expect(await servedLive(url, 3)).toBeUndefined();
+    await call(user, 'get', `${url}/versions/3/view`);
+    expect(links.mock.lastCall?.[0]).not.toHaveProperty('live');
+    expect((await publish({ baseVersion: 3, from: 1 })).body.version.live).toEqual(live);
+    expect((await call(user, 'get', `${url}/versions/1`)).body.version.live).toEqual(live);
+    const { data } = (await call(user, 'get', `${url}/versions`)).body;
+    expect(data).toHaveLength(4);
+    expect(JSON.stringify(data)).not.toContain('warehouse');
+  });
+
+  it('takes them along into a copy', async () => {
+    const user = newUser();
+    const { url } = await create(user, { ...page([shop]), live });
+    const copied = await call(user, 'post', `${url}/copy`, { version: 1 });
+    expect(copied.body.version.live).toEqual(live);
+    expect(await servedLive(`/${copied.body.artifact.artifactId}`, 1)).toEqual({
+      links: ['https://example.com/shop'],
+    });
+  });
+
+  it('looks for links in the sources of a page that is built, and builds it once', async () => {
+    const user = newUser();
+    const app = text('App.tsx', linked('https://example.com/shop'));
+    const { url } = await create(user, { title: 'Sales', kind: 'react', files: [app], live });
+    const links = ['https://example.com/shop'];
+    expect(await servedLive(url, 1)).toEqual({ links });
+    const files = [text('lib.ts', 'export {}')];
+    expect((await call(user, 'post', liveUrl(url), { baseVersion: 1, files })).status).toBe(201);
+    expect(await servedLive(url, 2)).toEqual({ links });
+    expect(build).toHaveBeenCalledTimes(2);
+  });
+
+  it('is off unless it is switched on, and stays with versions that have calls', async () => {
+    const user = newUser();
+    const { url } = await create(user, { ...page([shop]), live });
+    settings = {};
+    const refused = { error: { code: 'live_disabled' } };
+    const created = await call(user, 'post', '', { ...page(), live });
+    expect([created.status, created.body]).toEqual([403, refused]);
+    const changed = await call(user, 'post', liveUrl(url), { baseVersion: 1, live });
+    expect([changed.status, changed.body]).toEqual([403, refused]);
+    const edited = await call(user, 'post', liveUrl(url), { baseVersion: 1, files: [shop] });
+    expect(edited.body.version.live).toEqual(live);
+    expect(await servedLive(url, 2)).toBeDefined();
+  });
+
+  it('is for pages only, and says what is wrong with a call', async () => {
+    const user = newUser();
+    const document = { title: 'Text', kind: 'document', files: [text('a.md')], live };
+    const wrong = { ...page(), live: { calls: { sales: { server: 'warehouse' } } } };
+    for (const [body, message] of [
+      [document, 'html or react'],
+      [wrong, 'live.calls.sales.tool'],
+    ] as const) {
+      const refused = await call(user, 'post', '', body);
+      expect(refused.status).toBe(400);
+      expect(refused.body.error).toMatchObject({
+        code: 'invalid_live',
+        errors: [{ code: 'invalid_call', message: expect.stringContaining(message) }],
+      });
+    }
+    expect(await mongoose.models.Artifact.countDocuments()).toBe(0);
+  });
+
+  it('keeps no words of the page in a report', async () => {
+    const user = newUser();
+    const { artifact, url } = await create(user, { ...page([shop]), live });
+    const report = {
+      renderId: 'one',
+      status: 'errors',
+      errors: [{ message: 'balance-4711' }],
+      failedRequests: [],
+      violations: [],
+    };
+    expect((await call(user, 'post', `${url}/versions/1/report`, report)).status).toBe(204);
+    const key = { artifactId: artifact.artifactId, number: 1, user, ask: 'one' };
+    const { report: kept } = await db.getArtifactAnswer(key);
+    expect(kept).toMatchObject({ status: 'errors', errors: [{ message: expect.any(String) }] });
+    expect(JSON.stringify(kept)).not.toContain('4711');
+  });
+
+  it('lets the content filters read the calls', async () => {
+    const user = newUser();
+    const { url } = await create(user);
+    const calls = { sales: { ...live.calls.sales, arguments: { note: secret } } };
+    filters = { files: rule };
+    for (const [target, body] of [
+      ['', page()],
+      [liveUrl(url), { baseVersion: 1 }],
+    ] as const) {
+      const refused = await call(user, 'post', target, { ...body, live: { calls } });
+      expect(refused.status).toBe(400);
+      expect(refused.body.error).toBe('content_filter_block');
+    }
   });
 });

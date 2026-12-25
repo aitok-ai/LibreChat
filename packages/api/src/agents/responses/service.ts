@@ -1,5 +1,6 @@
 import type { DocumentBlock } from '~/types';
 import { hasNonPersistableDocumentUrl } from '../remote/documentUrl';
+import { describeInvalidParameter } from '../remote/ranges';
 /**
  * Open Responses API Service
  *
@@ -22,6 +23,7 @@ import type {
   InputContent,
   ModelContent,
   InputItem,
+  ItemStatus,
   Response,
   ResponseAccounting,
   ResponseError,
@@ -29,7 +31,9 @@ import type {
 } from './types';
 import type { UsageMetadata } from '~/stream/interfaces/IJobStore';
 import type { McpServerNameResolveContext } from '../mcpIdentity';
+import type { SubagentBuffers } from '../aggregation';
 import type { TextContentFragment } from '~/protection/types';
+import { DEFAULT_RESPONSE_SETTINGS } from './settings';
 import {
   writeDone,
   writeEvent,
@@ -181,22 +185,18 @@ export function validateResponseRequest(
         'Stored Responses require document URLs without query strings, credentials or fragments.',
     };
   }
-  if (request.temperature != null) {
-    const temp = request.temperature;
-    if (typeof temp !== 'number' || !Number.isFinite(temp) || temp < 0 || temp > 2) {
-      return { valid: false, error: 'temperature must be a number between 0 and 2' };
-    }
-  }
-
-  if (request.max_output_tokens != null) {
-    if (
-      typeof request.max_output_tokens !== 'number' ||
-      !Number.isInteger(request.max_output_tokens) ||
-      request.max_output_tokens < 1
-    ) {
-      return { valid: false, error: 'max_output_tokens must be a positive integer or null' };
-    }
-  }
+  const { reasoning } = request;
+  const parameterError = describeInvalidParameter(request, {
+    limits: ['max_output_tokens'],
+    effort: {
+      name: 'reasoning.effort',
+      value:
+        reasoning != null && typeof reasoning === 'object'
+          ? Reflect.get(reasoning, 'effort')
+          : undefined,
+    },
+  });
+  if (parameterError) return { valid: false, error: parameterError };
 
   if (
     request.previous_response_id !== undefined &&
@@ -427,7 +427,7 @@ function isInputMessage(
 export function convertInputToMessages(
   input: string | InputItem[],
   version: 1 | 2 = 2,
-  files?: ReadonlyMap<object, DocumentBlock>,
+  files?: ReadonlyMap<object, DocumentBlock | InternalContentPart>,
 ): InternalMessage[] {
   // Simple string input becomes a user message
   if (typeof input === 'string') {
@@ -547,7 +547,7 @@ export function convertInputToMessages(
 /** Maps Open Responses content parts to the content parts LibreChat persists. */
 function convertContentParts(
   parts: (InputContent | ModelContent)[],
-  files?: ReadonlyMap<object, DocumentBlock>,
+  files?: ReadonlyMap<object, DocumentBlock | InternalContentPart>,
 ): InternalContentPart[] {
   return parts
     .filter((part): part is InputContent | ModelContent => part != null)
@@ -559,10 +559,16 @@ function convertContentParts(
         return { type: 'text', text: (part as { refusal?: string }).refusal ?? '' };
       }
       if (part.type === 'input_image') {
+        const resolved = files?.get(part);
+        if (resolved) return resolved;
+        const imageUrl = (part as { image_url?: string }).image_url;
+        if (!imageUrl) {
+          return { type: 'text', text: '[Image]' };
+        }
         return {
           type: 'image_url',
           image_url: {
-            url: (part as { image_url?: string }).image_url,
+            url: imageUrl,
             detail: (part as { detail?: string }).detail,
           },
         };
@@ -641,7 +647,7 @@ export function toToolOutput(parts: InternalContentPart[]): InternalContentPart[
 /** Indexes every `function_call_output` in the input by its `call_id`. */
 function collectFunctionCallOutputs(
   input: InputItem[],
-  files?: ReadonlyMap<object, DocumentBlock>,
+  files?: ReadonlyMap<object, DocumentBlock | InternalContentPart>,
 ): Map<string, InternalToolCallPart['tool_call']['output']> {
   const outputs = new Map<string, InternalToolCallPart['tool_call']['output']>();
   for (const item of input) {
@@ -902,7 +908,12 @@ export function createResponsesEventHandlers(config: StreamHandlerConfig): {
   handlers: Record<string, { handle: (event: string, data: unknown, metadata?: unknown) => void }>;
   state: StreamState;
   finalizeStream: (usage?: Usage, accounting?: ResponseAccounting, response?: Response) => void;
-  prepareStreamResponse: (usage?: Usage, accounting?: ResponseAccounting) => Response;
+  /** `openItems`: how the items that are still open end, `completed` when left out. */
+  prepareStreamResponse: (
+    usage?: Usage,
+    accounting?: ResponseAccounting,
+    openItems?: ItemStatus,
+  ) => Response;
   failStream: (failure: ResponseStreamFailure) => void;
   emitClientToolDeferral: (callId: string, output: string) => void;
 } {
@@ -1071,9 +1082,22 @@ export function createResponsesEventHandlers(config: StreamHandlerConfig): {
   };
 
   /**
+   * End the calls that a run left without a result when it ended early. The response leaves them
+   * out, so a caller that was told of one has to hear that it is over. Their arguments may be cut
+   * off and are never announced as done.
+   */
+  const closeUnfinishedCalls = (): void => {
+    for (const [callId, { status }] of config.tracker.functionCalls) {
+      if (status !== 'in_progress') continue;
+      state.completedToolCalls.add(callId);
+      emitFunctionCallItemDone(config, callId, 'incomplete');
+    }
+  };
+
+  /**
    * Close any open content streams
    */
-  const closeOpenStreams = (): void => {
+  const closeOpenStreams = (status?: ItemStatus): void => {
     // Close message content if open
     if (state.messageContentStarted) {
       for (const [index, part] of config.tracker.currentMessage!.content.entries()) {
@@ -1089,7 +1113,7 @@ export function createResponsesEventHandlers(config: StreamHandlerConfig): {
 
     // Close message item if open
     if (state.messageStarted) {
-      emitMessageItemDone(config);
+      emitMessageItemDone(config, status);
       state.messageStarted = false;
     }
 
@@ -1102,7 +1126,7 @@ export function createResponsesEventHandlers(config: StreamHandlerConfig): {
 
     // Close reasoning item if open
     if (state.reasoningStarted) {
-      emitReasoningItemDone(config);
+      emitReasoningItemDone(config, status);
       state.reasoningStarted = false;
     }
   };
@@ -1317,11 +1341,16 @@ export function createResponsesEventHandlers(config: StreamHandlerConfig): {
   /**
    * Finalize the stream - close open items and emit completed
    */
-  const prepareStreamResponse = (usage?: Usage, accounting?: ResponseAccounting): Response => {
-    closeOpenStreams();
+  const prepareStreamResponse = (
+    usage?: Usage,
+    accounting?: ResponseAccounting,
+    openItems?: ItemStatus,
+  ): Response => {
+    closeOpenStreams(openItems);
     for (const [callId, output] of pendingClientToolDeferrals ?? []) {
       deliverClientToolDeferral(callId, output);
     }
+    if (openItems === 'incomplete') closeUnfinishedCalls();
     // A later step can announce a sibling before its arguments or deferral
     // are settled. Only terminate handoffs after the run has completed.
     closeOpenClientToolCalls();
@@ -1380,6 +1409,8 @@ export interface ResponseAggregator {
   toolOutputs: Map<string, string>;
   /** Server-resolved MCP server names by call_id for canonical persistence */
   mcpServerNames: Map<string, string>;
+  /** What the run's subagents did, by the call_id that started each, for canonical persistence */
+  subagents: SubagentBuffers;
   usage: {
     inputTokens: number;
     outputTokens: number;
@@ -1402,6 +1433,7 @@ export function createResponseAggregator(): ResponseAggregator {
     toolCalls: new Map(),
     toolOutputs: new Map(),
     mcpServerNames: new Map(),
+    subagents: new Map(),
     usage: {
       inputTokens: 0,
       outputTokens: 0,
@@ -1509,12 +1541,8 @@ export function buildAggregatedResponse(
     truncation: 'disabled',
     parallel_tool_calls: true,
     text: { format: { type: 'text' } },
-    temperature: 1,
-    top_p: 1,
-    presence_penalty: 0,
-    frequency_penalty: 0,
+    ...(context.settings ?? DEFAULT_RESPONSE_SETTINGS),
     top_logprobs: 0,
-    reasoning: null,
     user: null,
     usage: usageOverride ?? {
       input_tokens: aggregator.usage.inputTokens,
@@ -1523,7 +1551,6 @@ export function buildAggregatedResponse(
       input_tokens_details: { cached_tokens: aggregator.usage.cachedTokens },
       output_tokens_details: { reasoning_tokens: aggregator.usage.reasoningTokens },
     },
-    max_output_tokens: null,
     max_tool_calls: null,
     store: context.stored === true,
     background: false,

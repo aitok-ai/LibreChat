@@ -4,7 +4,7 @@ import type { Json } from './json.mts';
 import type { Case, Seen } from './harness.mts';
 import { golden, setup } from './harness.mts';
 import { MODELS } from './config.mts';
-import { arrived, ask, askAboutFile, ENTRIES, received, Remote, ROUTES } from './remote.mts';
+import { arrived, ask, askAboutFile, ENTRIES, pdfs, received, Remote, ROUTES } from './remote.mts';
 import { Gate } from './timeline.mts';
 import { text } from './json.mts';
 
@@ -30,6 +30,13 @@ for (const entry of ENTRIES) {
       { text: ['Done'] },
     );
     return { answer: await remote.run(entry, ask(route, agent, 'Use the tool')) };
+  });
+
+  golden(harness, name('step-limit'), async (run) => {
+    const agent = await run.agent('main', { tools: ['echo_mcp_plain'], recursion_limit: 3 });
+    const look = (value: string) => ({ tools: [{ name: 'echo_mcp_plain', args: { value } }] });
+    run.script('main', look('one'), look('two'));
+    return { answer: await remote.run(entry, ask(route, agent, 'Look around')) };
   });
 
   golden(harness, name('mcp-parent-header'), async (run) => {
@@ -119,10 +126,17 @@ for (const entry of ENTRIES) {
     }
     const stream = await remote.open(route, question);
     /* The picture is saved beside the run, so the answer waits for it to keep one order. */
-    await arrived(stream, '/images/');
+    await arrived(stream, '_img_');
     saved.open();
     await stream.ended;
-    return { answer: received(stream) };
+    const answer = received(stream);
+    if (route !== 'responses') return { answer };
+    const event = stream.frames.find((frame) => frame.event === 'librechat:attachment');
+    const token = harness.owner.key;
+    const { status, type } = await harness.client.send(text(event, 'data', 'attachment', 'url'), {
+      token,
+    });
+    return { answer, download: { status, type } };
   });
 
   golden(harness, name('error-before-first-token'), async (run) => {
@@ -460,6 +474,28 @@ golden(harness, 'responses-json/file-refused', async (run) => {
   };
 });
 
+/* The model takes 100 pages. An earlier PDF makes room for a later one, and one message alone
+ * cannot hold more. */
+for (const route of ROUTES) {
+  golden(harness, `${route}-json/pdf-pages`, async (run) => {
+    const agent = await run.agent('native', {
+      model: 'native',
+      model_parameters: { maxContextTokens: 400_000 },
+    });
+    run.script('native', { text: ['Read'] });
+    const list = route === 'completions' ? 'messages' : 'input';
+    const post = (messages: Json[]) => remote.post(route, { model: agent, [list]: messages });
+    return {
+      earlier: await post([
+        pdfs(route, { first: 60 }),
+        { role: 'assistant', content: 'Read' },
+        pdfs(route, { second: 60 }),
+      ]),
+      refused: await post([pdfs(route, { first: 60, second: 60 })]),
+    };
+  });
+}
+
 golden(harness, 'responses-json/file-continued', async (run) => {
   const agent = await run.agent('native', { model: 'native' });
   run.script('native', { text: ['Green'] }, { text: ['Still green'] });
@@ -570,6 +606,7 @@ for (const route of ROUTES) {
       ...questions.map(() => ({ reasoning: 'Let me see.', text: ['Noted'] })),
       { text: ['Three questions were asked.'] },
       { reasoning: 'Easy.', text: ['That is all'] },
+      ...(route === 'responses' ? [{ text: ['Still all'] }] : []),
     );
     const messages: Json[] = [];
     let previous: Json = {};
@@ -587,7 +624,9 @@ for (const route of ROUTES) {
     };
     for (const question of questions) await turn(question);
     await run.change(agent, { model_parameters: { maxContextTokens: 1500 } });
-    return { answer: await turn('And now?') };
+    const answer = await turn('And now?');
+    /** A stored reply keeps the summary, so the next turn makes none. */
+    return { answer, ...(route === 'responses' && { next: await turn('Sure?') }) };
   });
 }
 

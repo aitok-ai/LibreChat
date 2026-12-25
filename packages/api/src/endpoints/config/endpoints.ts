@@ -10,6 +10,7 @@ import {
 } from 'librechat-data-provider';
 import type {
   TConfig,
+  TAzureConfig,
   TAzureGroupMap,
   TEndpointsConfig,
   AgentCapabilities,
@@ -21,7 +22,9 @@ import type { TurnCaller } from '~/agents/scope';
 import { loadCustomEndpointsConfig as defaultLoadCustomEndpoints } from '~/endpoints/custom';
 import { ARTIFACT_TOOLS_MARKER, isArtifactToolsConfigured } from '~/exhibit/tools/register';
 import { isCodeEnvironmentSelectionEnabled } from '~/code/protocol';
+import { getServingConfig } from '~/agents/a2a/server/config';
 import { getAppConfigOptionsFromUser } from '~/app/service';
+import { listA2AAgents } from '~/agents/a2a/context';
 import { getResponsesApiRouting } from './responses';
 
 type PartialEndpointEntry = Partial<TConfig> & Record<string, unknown>;
@@ -52,6 +55,42 @@ function getAzureModelReasoningEfforts(
     ),
   );
   return declared.length > 0 ? { modelReasoningEfforts: Object.fromEntries(declared) } : {};
+}
+
+/** Only the model names and booleans reach the client; raw `addParams` stay server-side. */
+function getAzureNativeWebSearch(
+  azure?: Partial<Pick<TAzureConfig, 'groupMap' | 'modelGroupMap'>>,
+): Pick<TConfig, 'nativeWebSearch'> {
+  const groupMap = azure?.groupMap ?? {};
+  const resolveGroup = (group?: TAzureGroupMap[string]): boolean | undefined => {
+    if (group?.dropParams?.includes('web_search')) {
+      return false;
+    }
+    return typeof group?.addParams?.web_search === 'boolean'
+      ? group.addParams.web_search
+      : undefined;
+  };
+  const entries: Array<[string, boolean]> = [];
+  const modelGroupMap = azure?.modelGroupMap;
+  if (modelGroupMap && Object.keys(modelGroupMap).length > 0) {
+    for (const [model, mapping] of Object.entries(modelGroupMap)) {
+      const resolved = resolveGroup(mapping?.group ? groupMap[mapping.group] : undefined);
+      if (resolved !== undefined) {
+        entries.push([model, resolved]);
+      }
+    }
+  } else {
+    for (const group of Object.values(groupMap)) {
+      const resolved = resolveGroup(group);
+      if (resolved === undefined) {
+        continue;
+      }
+      for (const model of Object.keys(group?.models ?? {})) {
+        entries.push([model, resolved]);
+      }
+    }
+  }
+  return entries.length > 0 ? { nativeWebSearch: Object.fromEntries(entries) } : {};
 }
 
 /** A capability check also reads which endpoint the body names. */
@@ -85,6 +124,7 @@ export function createEndpointsConfigService(deps: EndpointsConfigDeps): {
       mergedConfig[EModelEndpoint.azureOpenAI] = {
         userProvide: false,
         ...getAzureModelReasoningEfforts(appConfig.endpoints[EModelEndpoint.azureOpenAI].groupMap),
+        ...getAzureNativeWebSearch(appConfig.endpoints[EModelEndpoint.azureOpenAI]),
       };
     }
 
@@ -109,6 +149,7 @@ export function createEndpointsConfigService(deps: EndpointsConfigDeps): {
         channels,
         disableBuilder,
         capabilities,
+        defaultDeferLoading,
         allowedProviders,
         statefulCodeSessions,
         maxSubagents,
@@ -117,6 +158,7 @@ export function createEndpointsConfigService(deps: EndpointsConfigDeps): {
         promptCache,
         skills,
       } = appConfig.endpoints[EModelEndpoint.agents];
+      const a2aAgents = listA2AAgents(appConfig.endpoints[EModelEndpoint.agents], req.user?.role);
       const learning = resolveSkillLearningConfig(skills?.learning);
       const toolApproval = appConfig.endpoints[EModelEndpoint.agents].toolApproval;
       /** Only advertise Accept edits when the endpoint fallback cannot force every
@@ -183,6 +225,9 @@ export function createEndpointsConfigService(deps: EndpointsConfigDeps): {
         /** Only the switch and ceiling reach the client; the limits stay server-side. */
         skills: { learning: { enabled: learning.enabled, maxMode: learning.maxMode } },
         ...(promptCache?.stableContext === true && { stableContext: true }),
+        ...(defaultDeferLoading === true && { defaultDeferLoading: true }),
+        ...(a2aAgents.length > 0 && { a2aAgents }),
+        ...(getServingConfig(appConfig) && { a2aServing: true }),
         toolApproval: {
           enabled: toolApproval?.enabled === true,
           agentModes: toolApproval?.enabled === true && toolApproval.agentModes === true,

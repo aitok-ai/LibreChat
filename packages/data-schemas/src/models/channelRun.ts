@@ -3,12 +3,20 @@ import type {
   ChannelRunView,
   ChannelRunPrincipal,
   ChannelDeliveryReceipt,
+  ChannelIngestedFile,
+  ChannelSkippedFile,
 } from 'librechat-data-provider';
 import type { Model } from 'mongoose';
 import { applyTenantIsolation } from './plugins/tenantIsolation';
 
+export interface ChannelRunInboundFiles {
+  ingested: ChannelIngestedFile[];
+  skipped: ChannelSkippedFile[];
+}
+
 export interface ChannelRunRecord
-  extends Omit<ChannelRunView, 'revision' | 'live' | 'conversationUrl'> {
+  extends Omit<ChannelRunView, 'revision' | 'live' | 'conversationUrl' | 'inboundFiles'> {
+  inboundFiles?: ChannelRunInboundFiles;
   tenantId: string;
   agentId: string;
   workspaceId?: string;
@@ -33,6 +41,12 @@ export interface ChannelRunRecord
     generationCreatedAt?: number;
     deliveryKey?: string;
     enqueueAttemptedAt?: number;
+    /** Pinned hydrated Slack thread context for deterministic Responses replay across retries. */
+    threadContext?: string;
+    /** Pinned Slack Assistant viewed channel metadata cue (`null` when a prior channel cue cleared). */
+    viewedChannelId?: string | null;
+    /** Pinned like the context above, because every retry must send the same request. */
+    timezone?: string;
   };
   errorCode?: string;
   deliveredAt?: number;
@@ -47,6 +61,12 @@ export interface ChannelLaneRecord {
   activeRunId?: string;
   conversationId?: string;
   responseId?: string;
+  /** Latest consumed Slack input message key in this actor lane's completed runs. */
+  lastExternalMessageKey?: string;
+  /** Confirmed Slack message keys delivered by the last completed run in this actor lane. */
+  lastDeliveredMessageKeys?: string[];
+  /** Most recent Slack Assistant viewed channel cue surfaced in this actor lane. */
+  lastViewedChannelId?: string;
   stopObservation?: {
     scopeId: string;
     eventAt: number;
@@ -128,6 +148,7 @@ export function createChannelRunModel(
       progress: Schema.Types.Mixed,
       preview: Schema.Types.Mixed,
       plan: Schema.Types.Mixed,
+      inboundFiles: Schema.Types.Mixed,
       receipts: { type: [receipt], required: true, default: [] },
       cancellationRequested: { type: Boolean, required: true, default: false },
       errorCode: String,
@@ -137,6 +158,7 @@ export function createChannelRunModel(
   );
   schema.index({ tenantId: 1, runId: 1 }, { unique: true });
   schema.index({ tenantId: 1, 'principal.userId': 1 });
+  schema.index({ tenantId: 1, 'principal.userId': 1, receivedAt: -1 });
   schema.index(
     {
       tenantId: 1,
@@ -201,6 +223,9 @@ export function createChannelLaneModel(
       activeRunId: String,
       conversationId: String,
       responseId: String,
+      lastExternalMessageKey: String,
+      lastDeliveredMessageKeys: [String],
+      lastViewedChannelId: String,
       stopObservation: {
         type: new Schema(
           {

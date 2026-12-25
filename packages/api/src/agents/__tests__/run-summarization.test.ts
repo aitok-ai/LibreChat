@@ -1,4 +1,10 @@
+import path from 'path';
 import { z } from 'zod';
+import { tmpdir } from 'os';
+import http2 from 'node:http2';
+import { JWT } from 'google-auth-library';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { NodeHttp2Handler } from '@smithy/node-http-handler';
 import { DynamicStructuredTool } from '@langchain/core/tools';
 import { HumanMessage, AIMessage } from '@langchain/core/messages';
 import { CallbackManager } from '@langchain/core/callbacks/manager';
@@ -30,6 +36,8 @@ import { executionFixture } from '~/agents/authority/execution.helper';
 import { initializeOpenAI } from '~/endpoints/openai/initialize';
 import { createSecretRebindingGuard } from '~/app/rebinding';
 import { getOpenAIConfig } from '~/endpoints/openai/config';
+import { createEnvReferencePolicy } from '~/app/allowlist';
+import { mergeOverrideLayers } from '~/app/overrides';
 
 // Mock winston logger — `format` must be callable so @librechat/data-schemas
 // dist module-load completes cleanly; see api/test/__mocks__/logger.js.
@@ -206,6 +214,22 @@ function makeLayeredSubagentDag(width: number, depth: number): TestRunAgent {
 }
 
 /** Helper: call createRun and return the captured agentInputs array */
+/** The config as librechat.yaml alone gives it: its summarization section is the operator's own. */
+function withYamlSummarization(
+  appConfig: AppConfig | undefined,
+  summarization: SummarizationConfig | undefined,
+): AppConfig | undefined {
+  return appConfig && { ...appConfig, config: { summarization, ...appConfig.config } };
+}
+
+/** The config when librechat.yaml holds the Azure groups it serves. */
+function withYamlGroups(appConfig: AppConfig): AppConfig {
+  const served = appConfig.endpoints?.azureOpenAI?.groupMap ?? {};
+  const groups = Object.entries(served).map(([group, entry]) => ({ group, ...entry }));
+  const endpoints = { ...appConfig.config?.endpoints, azureOpenAI: { groups } };
+  return { ...appConfig, config: { ...appConfig.config, endpoints } };
+}
+
 async function callAndCapture(
   opts: {
     agents?: ReturnType<typeof makeAgent>[];
@@ -236,7 +260,7 @@ async function callAndCapture(
     summarizationConfig: opts.summarizationConfig,
     summarizeOnly: opts.summarizeOnly,
     initialSummary: opts.initialSummary,
-    appConfig: opts.appConfig,
+    appConfig: withYamlSummarization(opts.appConfig, opts.summarizationConfig),
     messages: opts.messages,
     discoveredToolNames: opts.discoveredToolNames,
     compactionSemanticIndex: opts.compactionSemanticIndex,
@@ -284,7 +308,7 @@ type TestSummarizationParameters = Record<string, unknown> & {
  */
 function makeAppConfig(customEndpoints: TestCustomEndpoint[]): AppConfig {
   return {
-    config: {},
+    config: { endpoints: { [EModelEndpoint.custom]: customEndpoints } },
     fileStrategy: FileSources.local,
     imageOutputType: 'png',
     endpoints: {
@@ -1992,11 +2016,22 @@ describe('Cyber direct endpoint summary routing', () => {
 describe('Cyber summary target shaping', () => {
   it.each([
     { sourceModel: 'gpt-6-sol', baseURL: undefined, endpoint: EModelEndpoint.openAI },
+    {
+      sourceModel: 'gpt-6-sol',
+      baseURL: 'https://api.openai.com/v1',
+      endpoint: EModelEndpoint.openAI,
+    },
     { sourceModel: 'gpt-4.1-mini', baseURL: undefined, endpoint: EModelEndpoint.openAI },
     { sourceModel: 'gpt-6-sol', baseURL: 'https://api.openai.com/v1', endpoint: 'Daybreak' },
   ])(
     'shapes a Cyber summary while preserving $sourceModel transport',
     async ({ sourceModel, baseURL, endpoint }) => {
+      if (baseURL) {
+        jest.replaceProperty(process, 'env', {
+          ...process.env,
+          OPENAI_API_BASE: 'https://gateway.example/v1',
+        });
+      }
       const user = { id: 'summary-user', tenantId: 'summary-tenant' } as IUser;
       const { llmConfig, configOptions } = getOpenAIConfig(
         'resolved-user-key',
@@ -2009,7 +2044,7 @@ describe('Cyber summary target shaping', () => {
         },
         endpoint,
       );
-      const before = { ...llmConfig.modelKwargs };
+      const before = llmConfig.modelKwargs && { ...llmConfig.modelKwargs };
       const agents = await callAndCapture({
         agents: [
           makeReasoningAgent({
@@ -2038,8 +2073,12 @@ describe('Cyber summary target shaping', () => {
         model: 'gpt-6-cyber',
         access_programs: { cyber: 'daybreak_red' },
         safety_identifier: expect.stringMatching(/^[a-f0-9]{64}$/),
-        prompt_cache_options: { ttl: '12h' },
       });
+      if (sourceModel === 'gpt-6-sol' && endpoint === EModelEndpoint.openAI) {
+        expect(requests[0].body.prompt_cache_options).toEqual({ ttl: '12h' });
+      } else {
+        expect(requests[0].body).not.toHaveProperty('prompt_cache_options');
+      }
       expect(requests[0].body).not.toHaveProperty('reasoning');
       expect(llmConfig.modelKwargs).toEqual(before);
       expect((agents[0].clientOptions as Record<string, unknown>).modelKwargs).toEqual(before);
@@ -2137,6 +2176,7 @@ describe('Cyber summary target shaping', () => {
       const summaryParameters: TestSummarizationParameters = {
         streaming: false,
         ...(endpoint === EModelEndpoint.openAI && {
+          apiKey: 'summary-key',
           configuration: { baseURL: 'https://gateway.example/v1' },
         }),
       };
@@ -2167,7 +2207,7 @@ describe('Cyber summary target shaping', () => {
 });
 
 describe('Cyber summary model isolation', () => {
-  it.each(['gpt-6-sol', 'gpt-4.1-mini', 'gpt-6-cyber'])(
+  it.each(['gpt-6-sol', 'gpt-4.1-mini', 'gpt-6-cyber', 'gpt-6.2-cyber'])(
     'scopes Cyber access to the matching summary model, %s',
     async (model) => {
       const { llmConfig, configOptions } = getOpenAIConfig(
@@ -2200,7 +2240,7 @@ describe('Cyber summary model isolation', () => {
       expect(requests[0].body.model).toBe(model);
       expect(requests[0].url.origin).toBe('https://api.openai.com');
       expect(requests[0].headers.get('X-Test-Transport')).toBe('preserved');
-      if (model === 'gpt-6-cyber') {
+      if (model.endsWith('-cyber')) {
         expect(requests[0].body).toHaveProperty('access_programs.cyber', 'daybreak_red');
       } else {
         expect(requests[0].body).not.toHaveProperty('access_programs');
@@ -2595,6 +2635,75 @@ describe('Azure deployment alias', () => {
   );
 
   it.each([
+    { kind: 'mapped group', host: 'group-instance.openai.azure.com', key: 'group-key' },
+    { kind: 'user record', host: 'user-gateway.example.com', key: 'user-key' },
+  ])(
+    'keeps the key and address of a $kind together for a self-summary',
+    async ({ kind, host, key }) => {
+      jest.replaceProperty(process, 'env', {
+        ...process.env,
+        AZURE_API_KEY: 'server-key',
+        AZURE_OPENAI_BASEURL: 'user_provided',
+      });
+      const model = 'gpt-4.1';
+      const appConfig = makeAppConfig([]);
+      appConfig.endpoints!.allowedAddresses = ['user-gateway.example.com:443'];
+      appConfig.endpoints![EModelEndpoint.azureOpenAI] =
+        kind === 'mapped group'
+          ? {
+              isValid: true,
+              errors: [],
+              modelNames: [model],
+              modelGroupMap: { [model]: { group: 'main' } },
+              groupMap: {
+                main: {
+                  apiKey: 'group-key',
+                  instanceName: 'group-instance',
+                  version: '2024-10-21',
+                  models: { [model]: { deploymentName: 'group-deployment' } },
+                },
+              },
+            }
+          : undefined;
+      const options = await initializeOpenAI({
+        endpoint: EModelEndpoint.azureOpenAI,
+        model_parameters: { model },
+        runtime: { appConfig, user: { id: 'user-1' }, requestBody: {} },
+        db: {
+          getUserKeyValues: jest.fn().mockResolvedValue({
+            apiKey: JSON.stringify({
+              azureOpenAIApiKey: 'user-key',
+              azureOpenAIApiInstanceName: 'user-instance',
+              azureOpenAIApiDeploymentName: 'user-deployment',
+              azureOpenAIApiVersion: '2024-10-21',
+            }),
+            baseURL: 'https://user-gateway.example.com/openai/deployments/${DEPLOYMENT_NAME}',
+          }),
+        },
+      } as unknown as Parameters<typeof initializeOpenAI>[0]);
+      const agents = await callAndCapture({
+        agents: [
+          makeReasoningAgent({
+            endpoint: EModelEndpoint.azureOpenAI,
+            provider: Providers.AZURE,
+            model,
+            azureOptions: options.azureOptions,
+            model_parameters: { ...options.llmConfig, configuration: options.configOptions },
+          }),
+        ],
+        appConfig,
+        summarizeOnly: true,
+        summarizationConfig: { parameters: { streaming: false } },
+      });
+      expect(agents[0].summarizationEnabled).toBe(true);
+      const { requests } = await compactSummary(agents);
+      expect(requests).toHaveLength(1);
+      expect(requests[0].url.host).toBe(host);
+      expect(requests[0].headers.get('api-key')).toBe(key);
+    },
+  );
+
+  it.each([
     { parameterCap: undefined, expected: 512 },
     { parameterCap: '128', expected: 512 },
     { parameterCap: 0, expected: 512 },
@@ -2655,7 +2764,7 @@ describe('Azure deployment alias', () => {
       } as unknown as SummarizationConfig['parameters'];
       const agents = await callAndCapture({
         agents: [azureAstraAgent()],
-        appConfig,
+        appConfig: withYamlGroups(appConfig),
         summarizeOnly: true,
         summarizationConfig: { model, parameters },
       });
@@ -2703,6 +2812,7 @@ describe('Azure deployment alias', () => {
       {
         modelOptions: { model: 'gpt-5.6' },
         promptCacheKeyEnabled: true,
+        addParams: { prompt_cache_options: { ttl: '12h' } },
       },
       EModelEndpoint.openAI,
     );
@@ -2723,6 +2833,8 @@ describe('Azure deployment alias', () => {
     const parameters = summaryConfig.parameters as Record<string, unknown>;
     /** The key names the agent's stable prefix, which a summary request does not send. */
     expect(parameters).toHaveProperty('promptCacheKey', undefined);
+    expect(llmConfig.modelKwargs?.prompt_cache_options).toEqual({ ttl: '12h' });
+    expect(parameters).toHaveProperty('modelKwargs.prompt_cache_options', undefined);
   });
 
   it('keeps the deployment alias when the summarizer runs the agent model', async () => {
@@ -2905,7 +3017,7 @@ describe('Azure deployment alias', () => {
       (Run.create as jest.Mock).mockClear();
       const agents = await callAndCapture({
         agents: [azureAstraAgent()],
-        appConfig,
+        appConfig: withYamlGroups(appConfig),
         summarizeOnly: true,
         summarizationConfig,
       });
@@ -3471,7 +3583,9 @@ Retrieved context: a document
       instructions: 'Translate the user input',
       additional_instructions: 'Child memory',
       model_parameters: { model: 'test-model', promptCache: true },
-      alwaysApplySkillPrimes: [{ name: 'translation', body: 'Use the glossary.' }],
+      alwaysApplySkillPrimes: [
+        { name: 'translation', body: 'Use the glossary.', storedReferences: true },
+      ],
     });
     const agents = await callAndCapture({
       agents: [
@@ -3482,8 +3596,8 @@ Retrieved context: a document
       ],
     });
     const configs = agents[0].subagentConfigs as SubagentConfig[];
-    expect(configs[0].agentInputs?.additional_instructions).toContain(
-      'Child memory\n\n# Always-apply skill: translation\nUse the glossary.\n</system_context>',
+    expect(configs[0].agentInputs?.additional_instructions).toMatch(
+      /Child memory\n\n# Always-apply skill: translation\nFiles under references\/ are not in the code environment.*\n\nUse the glossary\.\n<\/system_context>/,
     );
     expect(
       configs[0].agentInputs?.additional_instructions?.match(/<system_context>/g),
@@ -3620,6 +3734,1089 @@ Retrieved context: a document
         additional_instructions: undefined,
       },
     ]);
+  });
+});
+
+describe('an address a stored document gives the summarizer', () => {
+  const summarize = async (baseURL: string, allowedAddresses?: string[]) => {
+    (Run.create as jest.Mock).mockClear();
+    const appConfig = makeAppConfig([]);
+    const [agent] = await callAndCapture({
+      agents: [makeAgent({ provider: 'openAI', endpoint: 'azureOpenAI', model: 'gpt-4.1' })],
+      appConfig: {
+        ...appConfig,
+        config: { summarization: {} },
+        endpoints: { ...appConfig.endpoints, allowedAddresses },
+      },
+      summarizationConfig: {
+        provider: 'openAI',
+        model: 'gpt-4.1',
+        parameters: { baseURL, apiKey: 'summary-key' },
+      },
+    });
+    return agent;
+  };
+
+  it('turns summaries off when it is private, and leaves the run as it is', async () => {
+    const warn = jest.spyOn(logger, 'warn');
+    const agent = await summarize('http://10.4.4.4:11434/v1');
+    expect(agent.summarizationEnabled).toBe(false);
+    expect(agent.provider).toBe('openAI');
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"10.4.4.4:11434"'));
+    warn.mockRestore();
+  });
+
+  it('is used, guarded, when it is public or exempted', async () => {
+    for (const [baseURL, allowed] of [
+      ['https://summary.example.com/v1', undefined],
+      ['http://10.4.4.5:11434/v1', ['10.4.4.5:11434']],
+    ] as const) {
+      const agent = await summarize(baseURL, allowed && [...allowed]);
+      const summary = agent.summarizationConfig as AgentInputs['summarizationConfig'];
+      expect(agent.summarizationEnabled).toBe(true);
+      expect(summary?.parameters?.configuration).toMatchObject({
+        baseURL,
+        fetchOptions: expect.objectContaining({ redirect: 'error' }),
+      });
+    }
+  });
+
+  it('turns summaries on a refused custom endpoint off', async () => {
+    const [agent] = await callAndCapture({
+      appConfig: {
+        ...makeAppConfig([
+          { name: 'Local', apiKey: 'k', baseURL: 'http://10.4.4.6:11434/v1' } as TestCustomEndpoint,
+        ]),
+        config: {},
+      },
+      summarizationConfig: { provider: 'Local', model: 'llama3' },
+    });
+    expect(agent.summarizationEnabled).toBe(false);
+  });
+});
+
+describe('a summarizer whose stored settings the merge leaves unavailable', () => {
+  const custom = (name: string, apiKey: string) =>
+    ({
+      name,
+      apiKey,
+      baseURL: 'https://gateway.example.com/v1',
+      models: { default: ['m'] },
+    }) as TestCustomEndpoint;
+  const serve = (overrides: Record<string, unknown>) => {
+    const base = { ...makeAppConfig([]), config: { summarization: {} } };
+    const layers = [
+      { principalType: PrincipalType.ROLE, principalId: 'USER', priority: 10, overrides },
+    ] as unknown as ConfigOverrideLayer[];
+    const envPolicy = createEnvReferencePolicy({ config: {}, allowlist: ['GATEWAY_KEY'] });
+    return mergeOverrideLayers(base, layers, { envPolicy });
+  };
+
+  it.each([
+    [
+      'parameters',
+      {
+        summarization: {
+          provider: 'openAI',
+          model: 'gpt-4.1',
+          parameters: { baseURL: 'https://gateway.example.com/v1', apiKey: '${GATEWAY_KEY}' },
+        },
+      },
+    ],
+    [
+      'parameters without an address',
+      {
+        summarization: {
+          provider: 'openAI',
+          model: 'gpt-4.1',
+          parameters: { apiKey: '${GATEWAY_KEY}' },
+        },
+      },
+    ],
+    [
+      'a custom endpoint',
+      {
+        endpoints: { custom: [custom('Gateway', '${GATEWAY_KEY}')] },
+        summarization: { provider: 'Gateway', model: 'm' },
+      },
+    ],
+  ])('turns summaries off and leaves the run as it is: %s', async (_label, overrides) => {
+    const appConfig = serve(overrides);
+    const [agent] = await callAndCapture({
+      agents: [makeAgent({ provider: 'openAI', endpoint: 'openAI', model: 'gpt-4.1' })],
+      appConfig,
+      summarizationConfig: appConfig.summarization as SummarizationConfig,
+    });
+    expect(agent.summarizationEnabled).toBe(false);
+    expect(agent.provider).toBe('openAI');
+    expect(JSON.stringify(agent)).not.toContain('GATEWAY_KEY');
+  });
+});
+
+describe('where a credential in `summarization.parameters` is sent', () => {
+  const GATEWAY = 'https://gateway.example.com';
+  const OPENAI = 'https://api.openai.com';
+  const ANTHROPIC = 'https://api.anthropic.com';
+  const GOOGLE = 'https://generativelanguage.googleapis.com';
+  const reply = {
+    id: 'summary',
+    model: 'summary',
+    type: 'message',
+    role: 'assistant',
+    object: 'chat.completion',
+    stop_reason: 'end_turn',
+    content: [{ type: 'text', text: 'They added numbers.' }],
+    choices: [
+      { index: 0, message: { role: 'assistant', content: 'They added.' }, finish_reason: 'stop' },
+    ],
+    candidates: [{ content: { role: 'model', parts: [{ text: 'They added.' }] } }],
+    usage: { prompt_tokens: 2, completion_tokens: 1, input_tokens: 2, output_tokens: 1 },
+  };
+
+  /** An agent on `endpoint` whose own client sends to the gateway. */
+  const onGateway = (provider: string, endpoint: string) =>
+    makeAgent({
+      provider,
+      endpoint,
+      model: 'm',
+      model_parameters: {
+        model: 'm',
+        apiKey: 'agent-key',
+        ...(provider === Providers.ANTHROPIC
+          ? { anthropicApiUrl: GATEWAY, clientOptions: { baseURL: GATEWAY } }
+          : { configuration: { baseURL: `${GATEWAY}/v1` } }),
+      },
+    });
+
+  /** A warning is logged once per tenant. */
+  let tenants = 0;
+
+  /** Runs one summary with the real client, and returns the request it makes. */
+  const summarize = async ({
+    env,
+    agent,
+    served,
+    configured,
+    summarization,
+    configuredSummarization = summarization,
+  }: {
+    env?: Record<string, string>;
+    agent: ReturnType<typeof makeAgent>;
+    served: AppConfig['endpoints'];
+    configured: NonNullable<AppConfig['config']>['endpoints'];
+    summarization: SummarizationConfig;
+    configuredSummarization?: SummarizationConfig;
+  }) => {
+    jest.replaceProperty(process, 'env', {
+      SUMMARY_KEY: 'summary-value',
+      OPENAI_API_KEY: 'openai-value',
+      ANTHROPIC_API_KEY: 'anthropic-value',
+      ...env,
+    });
+    (Run.create as jest.Mock).mockClear();
+    const [input] = await callAndCapture({
+      agents: [agent],
+      summarizeOnly: true,
+      tenantId: `tenant-${tenants++}`,
+      summarizationConfig: { model: 'm', ...summarization },
+      appConfig: {
+        ...makeAppConfig([]),
+        endpoints: served,
+        summarization,
+        config: { endpoints: configured, summarization: configuredSummarization },
+      },
+    });
+    const requests: Array<{ origin: string; pathname: string; headers: Headers }> = [];
+    if (input.summarizationEnabled !== true) {
+      return { input, requests };
+    }
+    const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      const { origin, pathname } = new URL(url instanceof Request ? url.url : String(url));
+      const headers = url instanceof Request ? url.headers : init?.headers;
+      requests.push({ origin, pathname, headers: new Headers(headers) });
+      return Response.json(reply);
+    });
+    const actual = jest.requireActual<typeof import('@librechat/agents')>('@librechat/agents');
+    const [[runConfig]] = (Run.create as jest.Mock).mock.calls;
+    const run = await actual.Run.create({
+      ...runConfig,
+      graphConfig: { ...runConfig.graphConfig, agents: [input] },
+      tokenCounter: (message: BaseMessage) => String(message.content).length,
+    });
+    await run.processStream(
+      { messages: [1, 2, 3].flatMap(() => [new HumanMessage('1 + 1?'), new AIMessage('2')]) },
+      { version: 'v2', configurable: { thread_id: 'summary' } },
+    );
+    fetch.mockRestore();
+    return { input, requests };
+  };
+
+  const custom = (entry: Partial<TEndpoint> = {}) => ({
+    custom: [{ name: 'Gateway', apiKey: 'k', baseURL: `${GATEWAY}/v1`, ...entry } as TEndpoint],
+  });
+  const stored = { served: custom(), configured: {} };
+  const moved = { served: custom(), configured: custom({ baseURL: 'https://own.example.com/v1' }) };
+  const personal = {
+    served: custom({ baseURL: 'user_provided' }),
+    configured: custom({ baseURL: 'user_provided' }),
+  };
+  const own = { served: custom(), configured: custom() };
+  const none = { served: {}, configured: {} };
+  const key = { apiKey: '${SUMMARY_KEY}', streaming: false };
+  /** Wider than librechat.yaml's schema, which holds no objects here. */
+  const withHeaders = (carrier: string) =>
+    ({
+      streaming: false,
+      [carrier]: { defaultHeaders: { 'X-Key': 'typed-value' } },
+    }) as unknown as SummarizationConfig['parameters'];
+
+  beforeEach(() => jest.mocked(logger.warn).mockClear());
+  afterEach(() => jest.restoreAllMocks());
+
+  it.each([
+    ['a stored endpoint', stored],
+    ['an endpoint a stored document moved', moved],
+    ['an endpoint whose address users enter', personal],
+  ])("goes to the named provider's own address for an agent on %s", async (_label, endpoints) => {
+    const openAI = await summarize({
+      ...endpoints,
+      agent: onGateway('openAI', 'Gateway'),
+      summarization: { provider: 'openAI', parameters: key },
+    });
+    expect(openAI.requests.map(({ origin }) => origin)).toEqual([OPENAI]);
+    expect(openAI.requests[0].headers.get('authorization')).toBe('Bearer summary-value');
+
+    const anthropic = await summarize({
+      ...endpoints,
+      agent: onGateway('anthropic', 'Gateway'),
+      summarization: { provider: 'anthropic', parameters: key },
+    });
+    expect(anthropic.requests.map(({ origin }) => origin)).toEqual([ANTHROPIC]);
+    expect(anthropic.requests[0].headers.get('x-api-key')).toBe('summary-value');
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  describe('once a profile entered it for a named endpoint', () => {
+    const MOVED = 'https://moved.example.com';
+    const entry = (baseURL: string, apiKey: string) => custom({ baseURL: `${baseURL}/v1`, apiKey });
+
+    /** Merges the profiles as a request does, and summarizes with what they give. */
+    const send = async (
+      base: AppConfig['endpoints'],
+      profiles: Record<string, unknown>[],
+      agent = makeAgent(),
+    ) => {
+      const appConfig: AppConfig = {
+        ...makeAppConfig([]),
+        endpoints: base,
+        config: { endpoints: base as never },
+      };
+      const layers = profiles.map((overrides, index) => ({
+        principalType: PrincipalType.ROLE,
+        principalId: `profile-${index}`,
+        priority: index,
+        overrides,
+      })) as unknown as ConfigOverrideLayer[];
+      const merged = mergeOverrideLayers(appConfig, layers, {
+        envPolicy: createEnvReferencePolicy({ config: {} }),
+      });
+      const { requests } = await summarize({
+        agent,
+        served: merged.endpoints,
+        configured: base as never,
+        summarization: merged.summarization as SummarizationConfig,
+        configuredSummarization: {},
+      });
+      return requests.map(({ origin, headers }) => [origin, headers.get('authorization')]);
+    };
+    const summarization = {
+      provider: 'Gateway',
+      model: 'm',
+      parameters: { apiKey: 'typed-key', streaming: false },
+    };
+
+    it.each<[string, AppConfig['endpoints'], Record<string, unknown>]>([
+      ['librechat.yaml', entry(GATEWAY, 'endpoint-key'), { summarization }],
+      ['that profile', {}, { summarization, endpoints: entry(GATEWAY, 'endpoint-key') }],
+    ])('goes only to the address the endpoint has in %s', async (_label, base, profile) => {
+      expect(await send(base, [profile])).toEqual([[GATEWAY, 'Bearer typed-key']]);
+
+      const moved = { endpoints: entry(MOVED, 'moved-key') };
+      expect(await send(base, [profile, moved])).toEqual([[MOVED, 'Bearer moved-key']]);
+      expect(await send(base, [profile, moved], onGateway('openAI', 'Gateway'))).toEqual([
+        [GATEWAY, 'Bearer agent-key'],
+      ]);
+
+      const own = {
+        ...moved,
+        summarization: { ...summarization, parameters: { apiKey: 'own-key' } },
+      };
+      expect(await send(base, [profile, own])).toEqual([[MOVED, 'Bearer own-key']]);
+    });
+  });
+
+  describe('for an agent on another provider', () => {
+    const PROXY = 'https://proxy.example.com';
+    const endpoints = {
+      all: { headers: { 'X-Team': 'shared', 'X-Scope': 'all' } },
+      openAI: { headers: { 'X-Scope': 'openAI' } },
+      anthropic: { headers: { 'X-Scope': 'anthropic' } },
+      google: { headers: { 'X-Scope': 'google' } },
+    };
+    const send = (
+      provider: string,
+      env: Record<string, string>,
+      served: AppConfig['endpoints'] = endpoints,
+      parameters: SummarizationConfig['parameters'] = {},
+    ) =>
+      summarize({
+        env: { GOOGLE_API_KEY: 'google-value', ...env },
+        agent: onGateway(
+          provider === 'anthropic' ? 'openAI' : 'anthropic',
+          provider === 'anthropic' ? 'openAI' : 'anthropic',
+        ),
+        served,
+        configured: served as never,
+        summarization: { provider, parameters: { streaming: false, ...parameters } },
+      });
+
+    it.each([
+      ['openAI', 'OPENAI_REVERSE_PROXY', 'authorization', 'Bearer openai-value', OPENAI],
+      ['anthropic', 'ANTHROPIC_REVERSE_PROXY', 'x-api-key', 'anthropic-value', ANTHROPIC],
+      ['google', 'GOOGLE_REVERSE_PROXY', 'x-goog-api-key', 'google-value', GOOGLE],
+    ])(
+      "uses the %s endpoint's proxy and its headers, and only with a proxy",
+      async (provider, variable, keyHeader, key, direct) => {
+        const proxied = await send(provider, { [variable]: PROXY });
+        expect(proxied.requests).toHaveLength(1);
+        const [{ origin, headers }] = proxied.requests;
+        expect(origin).toBe(PROXY);
+        expect(headers.get(keyHeader)).toBe(key);
+        expect(headers.get('x-team')).toBe('shared');
+        expect(headers.get('x-scope')).toBe(provider);
+
+        const unproxied = await send(provider, {});
+        expect(unproxied.requests.map((request) => request.origin)).toEqual([direct]);
+        expect(unproxied.requests[0].headers.get('x-team')).toBeNull();
+      },
+    );
+
+    it('uses the Google address and authorization header librechat.yaml and the environment set', async () => {
+      const google = { baseURL: '${GOOGLE_GATEWAY}' };
+      const env = {
+        GOOGLE_REVERSE_PROXY: 'https://unused.example.com',
+        GOOGLE_AUTH_HEADER: 'true',
+      };
+      const { requests } = await send('google', { ...env, GOOGLE_GATEWAY: PROXY }, { google });
+      expect(requests.map(({ origin }) => origin)).toEqual([PROXY]);
+      expect(requests[0].headers.get('authorization')).toBe('Bearer google-value');
+
+      expect((await send('google', env, { google })).requests).toEqual([]);
+    });
+
+    it("uses the Bedrock endpoint's proxy", async () => {
+      const connect = jest.spyOn(http2, 'connect').mockImplementation(() => {
+        throw new Error('offline');
+      });
+      const aws = {
+        AWS_DEFAULT_REGION: 'eu-west-1',
+        AWS_ACCESS_KEY_ID: 'id',
+        AWS_SECRET_ACCESS_KEY: 'key',
+      };
+      await send('bedrock', { ...aws, BEDROCK_REVERSE_PROXY: 'proxy.example.com' });
+      expect(new URL(String(connect.mock.calls[0]?.[0])).origin).toBe(PROXY);
+    });
+
+    it.each([
+      ['anthropic', 'ANTHROPIC_REVERSE_PROXY', 'anthropicApiUrl'],
+      ['google', 'GOOGLE_REVERSE_PROXY', 'baseUrl'],
+    ])('keeps the address the parameters set for %s', async (provider, variable, option) => {
+      const { requests } = await send(provider, { [variable]: PROXY }, endpoints, {
+        [option]: 'https://summary.example.com',
+      });
+      expect(requests.map(({ origin }) => origin)).toEqual(['https://summary.example.com']);
+      expect(requests[0].headers.get('x-team')).toBeNull();
+    });
+
+    it.each<[string, Record<string, string>]>([
+      ['no proxy', {}],
+      ['a proxy', { OPENAI_REVERSE_PROXY: PROXY }],
+      ['an address each user enters', { OPENAI_REVERSE_PROXY: 'user_provided' }],
+    ])('goes to the `baseURL` of the parameters with %s', async (_label, env) => {
+      const { requests } = await send('openAI', env, endpoints, { baseURL: `${GATEWAY}/v1` });
+      expect(requests.map(({ origin }) => origin)).toEqual([GATEWAY]);
+      expect(requests[0].headers.get('authorization')).toBe('Bearer openai-value');
+      expect(requests[0].headers.get('x-team')).toBeNull();
+    });
+
+    it('does not fall back to another address when that `baseURL` is unusable', async () => {
+      for (const baseURL of ['gateway.example.com', 'https://${UNSET_HOST}/v1']) {
+        const { input, requests } = await send('openAI', {}, endpoints, { baseURL });
+        expect(input.summarizationEnabled).toBe(false);
+        expect(requests).toEqual([]);
+      }
+    });
+
+    it('sends only a key saved with it to a `baseURL` a stored document set', async () => {
+      const sendStored = (
+        parameters: Record<string, string>,
+        configured: Record<string, string> = {},
+      ) =>
+        summarize({
+          ...none,
+          agent: onGateway('anthropic', 'anthropic'),
+          summarization: { provider: 'openAI', parameters: { streaming: false, ...parameters } },
+          configuredSummarization: { provider: 'openAI', parameters: configured },
+        });
+      const baseURL = `${GATEWAY}/v1`;
+      const { input, requests } = await sendStored({ baseURL, apiKey: 'typed-key' });
+      expect(requests.map(({ origin }) => origin)).toEqual([GATEWAY]);
+      expect(requests[0].headers.get('authorization')).toBe('Bearer typed-key');
+      expect(input.summarizationConfig).toMatchObject({
+        parameters: { configuration: { fetchOptions: { redirect: 'error' } } },
+      });
+
+      const yaml = { apiKey: '${SUMMARY_KEY}' };
+      for (const refused of [
+        await sendStored({ baseURL }),
+        await sendStored({ baseURL, ...yaml }, yaml),
+        await sendStored({ baseURL: 'http://10.4.4.7:11434/v1', apiKey: 'typed-key' }),
+      ]) {
+        expect(refused.input.summarizationEnabled).toBe(false);
+        expect(refused.requests).toEqual([]);
+      }
+    });
+
+    it('uses the key of the Google endpoint before the one its client reads', async () => {
+      const env = { GOOGLE_KEY: 'endpoint-value', GOOGLE_AUTH_HEADER: 'true' };
+      const direct = await send('google', { ...env, GOOGLE_API_KEY: '' });
+      expect(direct.requests.map(({ origin }) => origin)).toEqual([GOOGLE]);
+      expect(direct.requests[0].headers.get('x-goog-api-key')).toBe('endpoint-value');
+
+      const proxied = await send('google', { ...env, GOOGLE_REVERSE_PROXY: PROXY });
+      expect(proxied.requests[0].headers.get('x-goog-api-key')).toBe('endpoint-value');
+      expect(proxied.requests[0].headers.get('authorization')).toBe('Bearer endpoint-value');
+    });
+
+    describe('with a Google service account', () => {
+      const account = {
+        type: 'service_account',
+        project_id: 'own-project',
+        client_email: 'summary@own-project.iam.gserviceaccount.com',
+        private_key: 'unused',
+      };
+      const env = { GOOGLE_API_KEY: '', GOOGLE_SERVICE_KEY_FILE: JSON.stringify(account) };
+      const vertexConfig = {
+        enabled: true,
+        region: 'europe-west1',
+        models: { m: { deploymentName: 'claude-deployment' } },
+      };
+      const onVertex = { ...endpoints, anthropic: { vertexConfig } } as unknown as typeof endpoints;
+
+      it('sends Anthropic summaries to the deployment on Vertex AI', async () => {
+        jest.spyOn(JWT.prototype, 'getRequestHeaders').mockImplementation(async function (
+          this: JWT,
+        ) {
+          return { Authorization: `Bearer for ${this.email}` };
+        });
+        const { requests } = await send('anthropic', env, onVertex);
+        expect(requests).toHaveLength(1);
+        const [{ origin, pathname, headers }] = requests;
+        expect(origin).toBe('https://europe-west1-aiplatform.googleapis.com');
+        expect(pathname).toContain('/projects/own-project/');
+        expect(pathname).toContain('/models/claude-deployment:');
+        expect(headers.get('authorization')).toBe(`Bearer for ${account.client_email}`);
+        expect(headers.get('x-api-key')).toBeNull();
+      });
+
+      it('sends Google summaries to Vertex AI when the endpoint has no key', async () => {
+        const { input } = await send('google', { ...env, GOOGLE_LOC: 'europe-west1' });
+        expect(input.summarizationEnabled).toBe(true);
+        expect(input.summarizationConfig).toMatchObject({
+          provider: Providers.VERTEXAI,
+          parameters: {
+            location: 'europe-west1',
+            authOptions: { projectId: 'own-project', credentials: account },
+          },
+        });
+      });
+
+      it('makes no Google summary, with one warning, without a key and the account', async () => {
+        const missing = { ...env, GOOGLE_SERVICE_KEY_FILE: '/missing/account.json' };
+        const { input, requests } = await send('google', missing);
+        expect(input.summarizationEnabled).toBe(false);
+        expect(requests).toEqual([]);
+        const lines = jest.mocked(logger.warn).mock.calls.map(([line]) => String(line));
+        expect(lines).toEqual([
+          expect.stringContaining('"google" is disabled: the Google service'),
+        ]);
+      });
+
+      it.each([
+        ['the account', { GOOGLE_SERVICE_KEY_FILE: '/missing/account.json' }, 'claude-deployment'],
+        ['a usable deployment name', env, '../m'],
+      ])('makes no Anthropic summary without %s', async (_label, variables, deploymentName) => {
+        const config = { ...vertexConfig, models: { m: { deploymentName } } };
+        const served = { anthropic: { vertexConfig: config } } as unknown as typeof endpoints;
+        const { input, requests } = await send('anthropic', variables, served);
+        expect(input.summarizationEnabled).toBe(false);
+        expect(requests).toEqual([]);
+      });
+    });
+
+    const awsDefaults = {
+      AWS_ACCESS_KEY_ID: 'default-id',
+      AWS_SECRET_ACCESS_KEY: 'default-secret',
+      AWS_DEFAULT_REGION: 'us-west-2',
+    };
+    const perUserPair = {
+      BEDROCK_AWS_ACCESS_KEY_ID: 'user_provided',
+      BEDROCK_AWS_SECRET_ACCESS_KEY: 'user_provided',
+    };
+
+    it.each<[string, Record<string, string>, RegExp]>([
+      [
+        'its API key',
+        { BEDROCK_AWS_BEARER_TOKEN: 'bedrock-token', BEDROCK_AWS_DEFAULT_REGION: 'eu-west-1' },
+        /^Bearer bedrock-token$/,
+      ],
+      [
+        'its static keys',
+        {
+          BEDROCK_AWS_ACCESS_KEY_ID: 'own-id',
+          BEDROCK_AWS_SECRET_ACCESS_KEY: 'own-secret',
+          BEDROCK_AWS_DEFAULT_REGION: 'eu-west-1',
+        },
+        /Credential=own-id\/\d+\/eu-west-1\//,
+      ],
+      [
+        'the default AWS variables',
+        { ...awsDefaults, BEDROCK_AWS_DEFAULT_REGION: 'eu-west-1' },
+        /Credential=default-id\/\d+\/us-west-2\//,
+      ],
+      [
+        'the default AWS variables when users enter an API key',
+        { ...awsDefaults, BEDROCK_AWS_BEARER_TOKEN: 'user_provided' },
+        /Credential=default-id\/\d+\/us-west-2\//,
+      ],
+      [
+        'the default AWS variables when users enter one of the static keys',
+        { ...awsDefaults, BEDROCK_AWS_ACCESS_KEY_ID: 'user_provided' },
+        /Credential=default-id\/\d+\/us-west-2\//,
+      ],
+      [
+        'its static keys when users enter an API key',
+        {
+          ...awsDefaults,
+          BEDROCK_AWS_ACCESS_KEY_ID: 'own-id',
+          BEDROCK_AWS_SECRET_ACCESS_KEY: 'own-secret',
+          BEDROCK_AWS_BEARER_TOKEN: 'user_provided',
+        },
+        /Credential=own-id\/\d+\/us-west-2\//,
+      ],
+      [
+        'the default Bedrock API key when users enter the static keys',
+        { ...awsDefaults, ...perUserPair, AWS_BEARER_TOKEN_BEDROCK: 'default-token' },
+        /^Bearer default-token$/,
+      ],
+    ])('signs Bedrock summaries with %s', async (_label, env, authorization) => {
+      const handle = jest
+        .spyOn(NodeHttp2Handler.prototype, 'handle')
+        .mockRejectedValue(new Error('offline'));
+      await send('bedrock', env);
+      const headers = new Headers(
+        Object.entries(handle.mock.calls[0][0].headers).filter(([name]) => !name.startsWith(':')),
+      );
+      expect(headers.get('authorization')).toMatch(authorization);
+    });
+
+    it('signs Bedrock summaries with the default AWS profile, which no variable shows, when users enter an API key', async () => {
+      const directory = mkdtempSync(path.join(tmpdir(), 'aws-'));
+      const file = path.join(directory, 'credentials');
+      writeFileSync(
+        file,
+        '[default]\naws_access_key_id = profile-id\naws_secret_access_key = profile-secret\n',
+      );
+      const handle = jest
+        .spyOn(NodeHttp2Handler.prototype, 'handle')
+        .mockRejectedValue(new Error('offline'));
+      await send('bedrock', {
+        BEDROCK_AWS_BEARER_TOKEN: 'user_provided',
+        AWS_DEFAULT_REGION: 'us-west-2',
+        AWS_SHARED_CREDENTIALS_FILE: file,
+      });
+      rmSync(directory, { recursive: true });
+      expect(handle.mock.calls[0][0].headers.authorization).toMatch(
+        /Credential=profile-id\/\d+\/us-west-2\//,
+      );
+    });
+
+    it('uses the AWS profile of the Bedrock endpoint', async () => {
+      jest.spyOn(NodeHttp2Handler.prototype, 'handle').mockRejectedValue(new Error('offline'));
+      const env = { BEDROCK_AWS_PROFILE: 'summary', AWS_DEFAULT_REGION: 'eu-west-1' };
+      const { input } = await send('bedrock', env);
+      expect(input.summarizationConfig).toMatchObject({ parameters: { profile: 'summary' } });
+    });
+
+    it.each<[string, Record<string, string>]>([
+      ['openAI', { OPENAI_REVERSE_PROXY: 'user_provided' }],
+      ['openAI', { OPENAI_API_KEY: 'user_provided' }],
+      ['anthropic', { ANTHROPIC_API_KEY: 'user_provided' }],
+      ['anthropic', { ANTHROPIC_REVERSE_PROXY: 'user_provided' }],
+      ['google', { GOOGLE_KEY: 'user_provided', GOOGLE_API_KEY: '' }],
+      ['google', { GOOGLE_KEY: 'user_provided', GOOGLE_API_KEY: 'user_provided' }],
+      ['google', { GOOGLE_REVERSE_PROXY: 'user_provided' }],
+      ['bedrock', { ...awsDefaults, ...perUserPair }],
+      [
+        'bedrock',
+        { ...awsDefaults, BEDROCK_AWS_BEARER_TOKEN: 'user_provided', AWS_DEFAULT_REGION: '' },
+      ],
+      [
+        'bedrock',
+        {
+          ...awsDefaults,
+          BEDROCK_AWS_ACCESS_KEY_ID: 'own-id',
+          BEDROCK_AWS_SECRET_ACCESS_KEY: 'own-secret',
+          BEDROCK_AWS_SESSION_TOKEN: 'user_provided',
+        },
+      ],
+    ])('makes no %s summary, with one warning, when users enter %j', async (provider, env) => {
+      const { input, requests } = await send(provider, env);
+      expect(input.summarizationEnabled).toBe(false);
+      expect(requests).toEqual([]);
+      const lines = jest.mocked(logger.warn).mock.calls.map(([line]) => String(line));
+      expect(lines).toEqual([expect.stringContaining(`"${provider}" is disabled: each user`)]);
+      expect(lines[0]).not.toMatch(/-value/);
+    });
+
+    it("uses the server's GOOGLE_API_KEY when users enter GOOGLE_KEY", async () => {
+      const env = {
+        GOOGLE_KEY: 'user_provided',
+        GOOGLE_AUTH_HEADER: 'true',
+        GOOGLE_REVERSE_PROXY: PROXY,
+      };
+      const { requests } = await send('google', env);
+      expect(requests.map(({ origin }) => origin)).toEqual([PROXY]);
+      expect(requests[0].headers.get('x-goog-api-key')).toBe('google-value');
+      expect(requests[0].headers.get('authorization')).toBe('Bearer google-value');
+    });
+
+    it('sends no session token users enter along with keys the parameters set', async () => {
+      const handle = jest
+        .spyOn(NodeHttp2Handler.prototype, 'handle')
+        .mockRejectedValue(new Error('offline'));
+      const env = { ...awsDefaults, ...perUserPair, BEDROCK_AWS_SESSION_TOKEN: 'user_provided' };
+      const keys = { bedrockApiKey: 'summary-id', bedrockApiSecret: 'summary-secret' };
+      await send('bedrock', env, endpoints, keys);
+      const { headers } = handle.mock.calls[0][0];
+      expect(headers.authorization).toMatch(/Credential=summary-id\//);
+      expect(headers['x-amz-security-token']).toBeUndefined();
+
+      handle.mockClear();
+      await send('bedrock', env, endpoints, { ...keys, bedrockApiSessionToken: 'summary-session' });
+      expect(handle.mock.calls[0][0].headers['x-amz-security-token']).toBe('summary-session');
+    });
+
+    it('still uses a key the parameters set when users enter their own', async () => {
+      const own = { apiKey: '${SUMMARY_KEY}' };
+      const openAI = await send('openAI', { OPENAI_API_KEY: 'user_provided' }, endpoints, own);
+      expect(openAI.requests[0].headers.get('authorization')).toBe('Bearer summary-value');
+      const google = await send('google', { GOOGLE_KEY: 'user_provided' }, endpoints, own);
+      expect(google.requests[0].headers.get('x-goog-api-key')).toBe('summary-value');
+    });
+  });
+
+  describe('for an agent whose client is the OpenAI one, once the parameters name an address', () => {
+    const SUMMARY = 'https://summary.example.com';
+    const headers = { 'X-Team': 'shared' };
+    const send = (
+      endpoint: string,
+      provider: string | undefined,
+      parameters: Record<string, string>,
+      {
+        env,
+        apiKey = 'endpoint-key',
+        configured,
+      }: {
+        env?: Record<string, string>;
+        apiKey?: string;
+        configured?: Record<string, string>;
+      } = {},
+    ) => {
+      const served = { ...custom({ apiKey, headers }), openAI: { headers } };
+      return summarize({
+        env,
+        served,
+        configured: served as never,
+        agent: onGateway('openAI', endpoint),
+        summarization: {
+          provider,
+          parameters: { baseURL: `${SUMMARY}/v1`, streaming: false, ...parameters },
+        },
+        ...(configured && { configuredSummarization: { provider, parameters: configured } }),
+      });
+    };
+
+    it.each<[string, string | undefined, string]>([
+      ['openAI', 'openAI', 'openai-value'],
+      ['openAI', undefined, 'openai-value'],
+      ['Gateway', 'Gateway', 'endpoint-key'],
+      ['Gateway', undefined, 'endpoint-key'],
+      ['Gateway', 'openAI', 'openai-value'],
+      ['openAI', 'Gateway', 'endpoint-key'],
+    ])(
+      'goes there with the key set for it, else the one of the endpoint: agent on %s, provider %s',
+      async (endpoint, provider, endpointKey) => {
+        for (const [parameters, sent] of [
+          [{}, endpointKey],
+          [{ apiKey: '${SUMMARY_KEY}' }, 'summary-value'],
+        ] as const) {
+          const { requests } = await send(endpoint, provider, parameters);
+          expect(requests.map(({ origin }) => origin)).toEqual([SUMMARY]);
+          expect(requests[0].headers.get('authorization')).toBe(`Bearer ${sent}`);
+          expect(requests[0].headers.get('x-team')).toBeNull();
+        }
+      },
+    );
+
+    it.each<[string, string, string | undefined, Parameters<typeof send>[3]]>([
+      [
+        'users enter the OpenAI key',
+        'openAI',
+        'openAI',
+        { env: { OPENAI_API_KEY: 'user_provided' } },
+      ],
+      ['users enter the key of the endpoint', 'Gateway', undefined, { apiKey: 'user_provided' }],
+      ['the server has no OpenAI key', 'Gateway', 'openAI', { env: { OPENAI_API_KEY: '' } }],
+      ['a stored document set the address', 'openAI', 'openAI', { configured: {} }],
+      ['a stored document set it for the endpoint', 'Gateway', undefined, { configured: {} }],
+      ['a stored document set it for an Azure agent', 'azureOpenAI', 'openAI', { configured: {} }],
+    ])(
+      'makes no summary, with one warning, when %s, unless a key was set with it',
+      async (_label, endpoint, provider, options) => {
+        const { input, requests } = await send(endpoint, provider, {}, options);
+        expect(input.summarizationEnabled).toBe(false);
+        expect(requests).toEqual([]);
+        expect(logger.warn).toHaveBeenCalledTimes(1);
+
+        const keyed = await send(endpoint, provider, { apiKey: 'typed-key' }, options);
+        expect(keyed.requests.map(({ origin }) => origin)).toEqual([SUMMARY]);
+        expect(keyed.requests[0].headers.get('authorization')).toBe('Bearer typed-key');
+      },
+    );
+
+    it("keeps the agent's client, a key users enter included, when it is the agent's own address", async () => {
+      const { requests } = await send(
+        'openAI',
+        'openAI',
+        { baseURL: `${GATEWAY}/v1/` },
+        { env: { OPENAI_API_KEY: 'user_provided' } },
+      );
+      expect(requests.map(({ origin }) => origin)).toEqual([GATEWAY]);
+      expect(requests[0].headers.get('authorization')).toBe('Bearer agent-key');
+    });
+
+    it('keeps the headers of a custom endpoint when it is the address of that endpoint', async () => {
+      const { requests } = await send('openAI', 'Gateway', { baseURL: `${GATEWAY}/v1/` });
+      expect(requests.map(({ origin }) => origin)).toEqual([GATEWAY]);
+      expect(requests[0].headers.get('authorization')).toBe('Bearer endpoint-key');
+      expect(requests[0].headers.get('x-team')).toBe('shared');
+    });
+
+    it('makes no summary when the address is unusable', async () => {
+      for (const endpoint of ['openAI', 'Gateway']) {
+        const { input, requests } = await send(endpoint, undefined, { baseURL: 'no-url' });
+        expect(input.summarizationEnabled).toBe(false);
+        expect(requests).toEqual([]);
+      }
+    });
+  });
+
+  describe('for an agent on Azure OpenAI that summarizes there, once the parameters name an address', () => {
+    const SUMMARY = 'https://summary.example.com';
+    const DEPLOYMENTS = 'openai/deployments/${DEPLOYMENT_NAME}';
+    const USER_INSTANCE = 'https://user-instance.openai.azure.com';
+    const USER_GATEWAY = 'https://user-gateway.example.com';
+    /** Spares the address a user entered the DNS lookup. */
+    const allowedAddresses = ['user-gateway.example.com:443'];
+    const server = {
+      AZURE_API_KEY: 'server-key',
+      AZURE_OPENAI_API_INSTANCE_NAME: 'server-instance',
+      AZURE_OPENAI_API_DEPLOYMENT_NAME: 'server-deployment',
+      AZURE_OPENAI_API_VERSION: '2024-10-21',
+    };
+    const perUser = { AZURE_API_KEY: 'user_provided' };
+    const perUserAddress = { ...server, AZURE_OPENAI_BASEURL: 'user_provided' };
+    const group = {
+      azureOpenAI: validateAzureGroups([
+        {
+          group: 'g',
+          apiKey: 'group-key',
+          instanceName: 'group-instance',
+          version: '2024-10-21',
+          models: { 'gpt-4.1': { deploymentName: 'group-deployment' } },
+        },
+      ]),
+    } as AppConfig['endpoints'];
+
+    /** Summarizes for an agent whose client the endpoint itself set up. */
+    const send = async (
+      env: Record<string, string>,
+      parameters: Record<string, string | boolean>,
+      {
+        served = {},
+        isStored = false,
+      }: { served?: AppConfig['endpoints']; isStored?: boolean } = {},
+    ) => {
+      jest.replaceProperty(process, 'env', { ...env });
+      const model = 'gpt-4.1';
+      const options = await initializeOpenAI({
+        endpoint: EModelEndpoint.azureOpenAI,
+        model_parameters: { model },
+        runtime: {
+          appConfig: { ...makeAppConfig([]), endpoints: { allowedAddresses, ...served } },
+          user: { id: 'user-1' },
+          requestBody: {},
+        },
+        db: {
+          getUserKeyValues: async () => ({
+            apiKey: JSON.stringify({
+              azureOpenAIApiKey: 'user-key',
+              azureOpenAIApiInstanceName: 'user-instance',
+              azureOpenAIApiDeploymentName: 'user-deployment',
+              azureOpenAIApiVersion: '2024-10-21',
+            }),
+            baseURL: `${USER_GATEWAY}/${DEPLOYMENTS}`,
+          }),
+        },
+      } as unknown as Parameters<typeof initializeOpenAI>[0]);
+      const { input, requests } = await summarize({
+        env,
+        served,
+        configured: served as never,
+        agent: makeAgent({
+          model,
+          endpoint: EModelEndpoint.azureOpenAI,
+          provider: Providers.AZURE,
+          azureOptions: options.azureOptions,
+          model_parameters: { ...options.llmConfig, configuration: options.configOptions },
+        }),
+        summarization: { model, parameters: { streaming: false, ...parameters } },
+        ...(isStored && { configuredSummarization: { model, parameters: {} } }),
+      });
+      return {
+        input,
+        sent: requests.map(({ origin, pathname, headers }) => [
+          `${origin}${pathname}`,
+          headers.get('api-key'),
+        ]),
+      };
+    };
+
+    const baseURL = `${SUMMARY}/${DEPLOYMENTS}`;
+
+    it.each<[string, Record<string, string>, Parameters<typeof send>[2]]>([
+      ['users enter the key', perUser, {}],
+      ['a stored document set the address', {}, { served: group, isStored: true }],
+    ])(
+      'makes no summary, with one warning, when %s, unless a key was set with it',
+      async (_label, env, options) => {
+        const { input, sent } = await send(env, { baseURL }, options);
+        expect(sent).toEqual([]);
+        expect(input.summarizationEnabled).toBe(false);
+        expect(logger.warn).toHaveBeenCalledTimes(1);
+
+        const keyed = await send(env, { baseURL, apiKey: 'typed-key' }, options);
+        expect(keyed.sent).toEqual([[expect.stringContaining(SUMMARY), 'typed-key']]);
+      },
+    );
+
+    it.each([
+      [false, 'openai/deployments/server-deployment/chat/completions'],
+      [true, 'openai/v1/responses'],
+    ])(
+      "goes there with the server's key and deployment for an agent on a user's address: Responses %s",
+      async (useResponsesApi, pathname) => {
+        const { input, sent } = await send(perUserAddress, { baseURL, useResponsesApi });
+        expect(sent).toEqual([[`${SUMMARY}/${pathname}`, 'server-key']]);
+        expect(JSON.stringify(input.summarizationConfig)).not.toContain('user-');
+      },
+    );
+
+    it('goes there with the key and deployment of the group', async () => {
+      const { sent } = await send({}, { baseURL }, { served: group });
+      expect(sent).toEqual([
+        [`${SUMMARY}/openai/deployments/group-deployment/chat/completions`, 'group-key'],
+      ]);
+    });
+
+    it.each([
+      ['the instance', perUser, 'https://${INSTANCE_NAME}.openai.azure.com', USER_INSTANCE],
+      ['the address', perUserAddress, `${USER_GATEWAY}/openai/v1`, USER_GATEWAY],
+    ])('keeps the key a user entered for %s it names', async (_label, env, own, origin) => {
+      const { sent } = await send(env, { baseURL: own });
+      expect(sent).toEqual([[expect.stringContaining(origin), 'user-key']]);
+    });
+  });
+
+  it('covers headers, which go out with the key of the environment', async () => {
+    const openAI = await summarize({
+      ...stored,
+      env: { OPENAI_REVERSE_PROXY: 'https://openai.example.com/v1' },
+      agent: onGateway('openAI', 'Gateway'),
+      summarization: { provider: 'openAI', parameters: withHeaders('configuration') },
+    });
+    expect(openAI.requests[0].origin).toBe('https://openai.example.com');
+    expect(openAI.requests[0].headers.get('authorization')).toBe('Bearer openai-value');
+    expect(openAI.requests[0].headers.get('x-key')).toBe('typed-value');
+
+    const anthropic = await summarize({
+      ...stored,
+      env: { ANTHROPIC_REVERSE_PROXY: 'https://anthropic.example.com' },
+      agent: onGateway('anthropic', 'Gateway'),
+      summarization: { provider: 'anthropic', parameters: withHeaders('clientOptions') },
+    });
+    expect(anthropic.requests[0].origin).toBe('https://anthropic.example.com');
+    expect(anthropic.requests[0].headers.get('x-api-key')).toBe('anthropic-value');
+    expect(anthropic.requests[0].headers.get('x-key')).toBe('typed-value');
+  });
+
+  const azureGroups = (instanceName: string) => ({
+    azureOpenAI: validateAzureGroups([
+      {
+        group: 'g',
+        apiKey: 'k',
+        instanceName,
+        version: '2025-04-01-preview',
+        models: { m: { deploymentName: 'd' } },
+      },
+    ]),
+  });
+  const azureAgent = makeAgent({
+    provider: 'azureOpenAI',
+    endpoint: 'azureOpenAI',
+    model: 'm',
+    model_parameters: {
+      model: 'm',
+      azureOpenAIApiKey: 'agent-key',
+      azureOpenAIApiInstanceName: 'typed',
+      azureOpenAIApiDeploymentName: 'd',
+      azureOpenAIApiVersion: '2025-04-01-preview',
+    },
+  });
+
+  it.each<[string, Omit<Parameters<typeof summarize>[0], 'summarization'>, string | undefined]>([
+    ['no provider is named', { ...stored, agent: onGateway('openAI', 'Gateway') }, undefined],
+    ['the named endpoint was moved', { ...moved, agent: makeAgent() }, 'Gateway'],
+    [
+      'users enter the address of the named endpoint',
+      { ...personal, agent: onGateway('openAI', 'Gateway') },
+      'Gateway',
+    ],
+    [
+      'the named endpoint has no client of its own',
+      {
+        served: {
+          custom: [...custom().custom, ...custom({ name: 'openrouter', apiKey: '' }).custom],
+        },
+        configured: custom({ name: 'openrouter', apiKey: '' }),
+        agent: onGateway('openrouter', 'Gateway'),
+      },
+      'openrouter',
+    ],
+    [
+      'users enter the address of OpenAI',
+      {
+        ...none,
+        env: { OPENAI_REVERSE_PROXY: 'user_provided' },
+        agent: onGateway('openAI', 'openAI'),
+      },
+      'openAI',
+    ],
+    [
+      'the provider has no usable key',
+      { ...stored, env: { SUMMARY_KEY: '' }, agent: onGateway('openAI', 'Gateway') },
+      'openAI',
+    ],
+    [
+      'the provider runs on Vertex AI',
+      {
+        served: { ...custom(), anthropic: { vertexConfig: { enabled: true } } } as never,
+        configured: {},
+        agent: onGateway('anthropic', 'Gateway'),
+      },
+      'anthropic',
+    ],
+    [
+      'the Azure group is stored',
+      { served: azureGroups('typed') as never, configured: {}, agent: azureAgent },
+      'azureOpenAI',
+    ],
+    [
+      'users enter their Azure resource',
+      { ...none, env: { AZURE_API_KEY: 'user_provided' }, agent: azureAgent },
+      'azureOpenAI',
+    ],
+    [
+      'the address of Google is stored',
+      {
+        served: { google: { baseURL: GATEWAY } } as never,
+        configured: {},
+        agent: makeAgent({ provider: 'google', endpoint: 'google', model: 'm' }),
+      },
+      'google',
+    ],
+  ])('turns summaries off, with one line, when %s', async (_label, options, provider) => {
+    const { input, requests } = await summarize({
+      ...options,
+      summarization: { provider, parameters: key },
+    });
+    expect(input.summarizationEnabled).toBe(false);
+    expect(requests).toEqual([]);
+    expect(JSON.stringify(input.summarizationConfig)).not.toContain('summary-value');
+    const lines = jest.mocked(logger.warn).mock.calls.map(([line]) => String(line));
+    expect(lines.filter((line) => !line.includes('"summarization.parameters.apiKey"'))).toEqual([]);
+    expect(lines.join()).toContain('(${SUMMARY_KEY})');
+    expect(lines.join()).not.toContain('summary-value');
+    expect(lines).toHaveLength(1);
+  });
+
+  it.each([
+    ['openAI', undefined, 'authorization', 'Bearer summary-value'],
+    ['openAI', 'openAI', 'authorization', 'Bearer summary-value'],
+    ['openAI', 'Gateway', 'authorization', 'Bearer summary-value'],
+    ['anthropic', 'anthropic', 'x-api-key', 'summary-value'],
+  ])(
+    'goes to the agent on an endpoint of librechat.yaml as set there: %s, provider %s',
+    async (agent, provider, header, value) => {
+      const { requests } = await summarize({
+        ...own,
+        agent: onGateway(agent, 'Gateway'),
+        summarization: { provider, parameters: key },
+      });
+      expect(requests.map(({ origin }) => origin)).toEqual([GATEWAY]);
+      expect(requests[0].headers.get(header)).toBe(value);
+    },
+  );
+
+  it('goes to the stored endpoint its own stored document names', async () => {
+    const { requests } = await summarize({
+      ...stored,
+      agent: makeAgent(),
+      summarization: { provider: 'Gateway', parameters: key },
+      configuredSummarization: {},
+    });
+    expect(requests.map(({ origin }) => origin)).toEqual([GATEWAY]);
+  });
+
+  it('leaves a summary without a credential on the client of the agent', async () => {
+    const { requests } = await summarize({
+      ...stored,
+      agent: onGateway('openAI', 'Gateway'),
+      summarization: { provider: 'openAI', parameters: { streaming: false } },
+    });
+    expect(requests.map(({ origin }) => origin)).toEqual([GATEWAY]);
+    expect(requests[0].headers.get('authorization')).toBe('Bearer agent-key');
   });
 });
 
@@ -4275,7 +5472,10 @@ describe('built-in provider request shaping', () => {
   it('does not claim a first-party endpoint behind a user baseURL', async () => {
     expect(await summarizeWith({ baseURL: 'https://gateway.internal/v1' })).toEqual({
       baseURL: 'https://gateway.internal/v1',
-      configuration: { fetchOptions: { dispatcher: expect.any(Object) } },
+      configuration: {
+        baseURL: 'https://gateway.internal/v1',
+        fetchOptions: { dispatcher: expect.any(Object) },
+      },
     });
   });
 
@@ -4341,18 +5541,10 @@ describe('built-in provider request shaping', () => {
     process.env.OPENAI_REVERSE_PROXY = 'https://gateway.internal/v1';
     try {
       expect(await summarizeWith()).toEqual({
-        configuration: { fetchOptions: { dispatcher: expect.any(Object) } },
-      });
-    } finally {
-      delete process.env.OPENAI_REVERSE_PROXY;
-    }
-  });
-
-  it('withholds the declaration when the base URL is user-provided', async () => {
-    process.env.OPENAI_REVERSE_PROXY = 'user_provided';
-    try {
-      expect(await summarizeWith()).toEqual({
-        configuration: { fetchOptions: { dispatcher: expect.any(Object) } },
+        configuration: {
+          baseURL: 'https://gateway.internal/v1',
+          fetchOptions: { dispatcher: expect.any(Object) },
+        },
       });
     } finally {
       delete process.env.OPENAI_REVERSE_PROXY;
@@ -5359,6 +6551,40 @@ async function callAndCaptureRunConfig({
   return createMock.mock.calls[0][0] as Record<string, unknown>;
 }
 
+describe('signed reasoning capture', () => {
+  const stable = {
+    endpoints: { agents: { promptCache: { stableContext: true } } },
+  } as unknown as AppConfig;
+  const primaryInput = (runConfig: Record<string, unknown>): Record<string, unknown> =>
+    (runConfig.graphConfig as { agents: Array<Record<string, unknown>> }).agents[0];
+
+  it.each([
+    ['Anthropic Messages API', 'anthropic', stable, {}, true],
+    ['Bedrock Claude', 'bedrock', stable, { model: 'us.anthropic.claude-test-v1:0' }, true],
+    ['stableContext off', 'anthropic', undefined, {}, false],
+    ['Vertex AI custom client', 'anthropic', stable, { createClient: () => ({}) }, false],
+    ['non-Claude Bedrock model', 'bedrock', stable, { model: 'deepseek.r1-v1:0' }, false],
+    ['OpenAI', 'openAI', stable, {}, false],
+  ])(
+    'sets providerReasoningReplay for %s -> %s',
+    async (_label, provider, appConfig, client, expected) => {
+      const runConfig = await callAndCaptureRunConfig({
+        overrides: {
+          provider,
+          endpoint: provider,
+          model_parameters: { model: 'model-1', ...client },
+        },
+        appConfig,
+      });
+      if (expected) {
+        expect(primaryInput(runConfig).providerReasoningReplay).toBe(true);
+      } else {
+        expect(primaryInput(runConfig)).not.toHaveProperty('providerReasoningReplay');
+      }
+    },
+  );
+});
+
 // ---------------------------------------------------------------------------
 // Suite: Langfuse run config
 // ---------------------------------------------------------------------------
@@ -5443,6 +6669,21 @@ describe('Langfuse run config', () => {
       },
       librechatTraceAttributes: exportTelemetry('central_only', 'fanout_disabled'),
     });
+  });
+
+  it.each([
+    { scope: undefined, id: 'ephemeral_abc', traced: true },
+    { scope: 'all', id: 'ephemeral_abc', traced: true },
+    { scope: 'agents', id: 'ephemeral_abc', traced: false },
+    { scope: 'agents', id: 'agent_abc123', traced: true },
+  ])('traces $id under scope $scope: $traced', async ({ scope, id, traced }) => {
+    process.env.LANGFUSE_PUBLIC_KEY = 'pk-central';
+    process.env.LANGFUSE_SECRET_KEY = 'sk-central';
+    const { langfuse } = await callAndCaptureRunConfig({
+      overrides: { id },
+      appConfig: { langfuse: { trace: { scope } } } as AppConfig,
+    });
+    expect(langfuse).toMatchObject(traced ? { publicKey: 'pk-central' } : { enabled: false });
   });
 
   it('adds tenant Langfuse credentials from tenant-scoped app config', async () => {
@@ -6566,6 +7807,34 @@ describe('HITL wiring is gated on hitlCapable', () => {
     }
   });
 
+  it.each([
+    ['the conversation of the run', { conversationId: 'convo-1' }, 'convo-1'],
+    [
+      'the conversation of the request body',
+      { requestBody: { messageId: 'message-1', conversationId: 'convo-2' } },
+      'convo-2',
+    ],
+  ])('builds the hooks once, for %s', async (_label, options, conversationId) => {
+    const factory = jest.fn(() => async () => ({ decision: 'ask' as const }));
+    registerToolApprovalHook(factory);
+    try {
+      const overrides = {
+        user: { id: 'user-1' },
+        tenantId: 'tenant-1',
+        appConfig: hitlAppConfig,
+        ...options,
+      };
+      await runAndGetConfig(overrides);
+      expect(factory.mock.calls).toEqual([
+        [{ userId: 'user-1', tenantId: 'tenant-1', appConfig: hitlAppConfig, conversationId }],
+      ]);
+      await runAndGetConfig({ ...overrides, resolvedToolApprovalHooks: [] });
+      expect(factory).toHaveBeenCalledTimes(1);
+    } finally {
+      clearToolApprovalHooks();
+    }
+  });
+
   it('keeps approval fully off when the endpoint disables it', async () => {
     const config = await runAndGetConfig({
       appConfig: {
@@ -7084,4 +8353,164 @@ describe('summarization destinations an override profile sets', () => {
       { url: expect.stringMatching(`^${GROUP_RESOURCE}`), apiKey: 'deployment-group-secret' },
     ]);
   });
+});
+
+describe("summary target's prompt cache retention", () => {
+  type Retention = '24h' | 'in-memory';
+  const azureSummary = 'gpt-4.1-mini';
+
+  function makeCacheConfig(levers: { all?: Retention; openAI?: Retention; azure?: Retention }) {
+    const appConfig = makeAppConfig([
+      { name: 'Gateway', apiKey: 'gateway-key', baseURL: 'https://gateway.example/v1' },
+    ]);
+    appConfig.endpoints!.all = { promptCacheRetention: levers.all };
+    appConfig.endpoints!.openAI = { promptCacheRetention: levers.openAI };
+    appConfig.endpoints!.azureOpenAI = {
+      isValid: true,
+      errors: [],
+      promptCacheRetention: levers.azure,
+      modelNames: [azureSummary],
+      modelGroupMap: { [azureSummary]: { group: 'summary' } },
+      groupMap: {
+        summary: {
+          apiKey: 'test-azure-key',
+          instanceName: 'summary-instance',
+          version: '2025-04-01-preview',
+          models: { [azureSummary]: { deploymentName: 'summary-production' } },
+        },
+      },
+    };
+    return appConfig;
+  }
+
+  const anthropicAgent = () =>
+    makeAgent({
+      provider: Providers.ANTHROPIC,
+      endpoint: EModelEndpoint.anthropic,
+      model: 'claude-sonnet-4-5',
+      model_parameters: { model: 'claude-sonnet-4-5' },
+    });
+
+  /** An agent as `initializeOpenAI` leaves it, its own endpoint's retention already resolved. */
+  function openAIAgent(endpoint: EModelEndpoint.openAI | EModelEndpoint.azureOpenAI) {
+    const { llmConfig, configOptions } = getOpenAIConfig(
+      'test-agent-key',
+      {
+        modelOptions: { model: 'gpt-6-astra' },
+        promptCacheRetention: '24h',
+        azure:
+          endpoint === EModelEndpoint.azureOpenAI
+            ? {
+                azureOpenAIApiInstanceName: 'agent-instance',
+                azureOpenAIApiDeploymentName: 'agent-production',
+                azureOpenAIApiVersion: '2025-04-01-preview',
+                azureOpenAIApiKey: 'test-agent-key',
+              }
+            : undefined,
+      },
+      endpoint,
+    );
+    expect(llmConfig.promptCacheRetention).toBe('24h');
+    return makeReasoningAgent({
+      provider: EModelEndpoint.openAI,
+      endpoint,
+      model: 'gpt-6-astra',
+      model_parameters: { ...llmConfig, configuration: configOptions },
+    });
+  }
+
+  async function summaryRetention(
+    agent: ReturnType<typeof makeAgent>,
+    provider: string,
+    model: string,
+    appConfig: AppConfig,
+  ) {
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      OPENAI_API_KEY: 'openai-summary-key',
+      OPENAI_REVERSE_PROXY: undefined,
+    });
+    const agents = await callAndCapture({
+      agents: [agent],
+      appConfig,
+      summarizeOnly: true,
+      summarizationConfig: { provider, model, parameters: { streaming: false } },
+    });
+    const { requests } = await compactSummary(agents);
+    expect(requests).toHaveLength(1);
+    return requests[0].body.prompt_cache_retention;
+  }
+
+  it.each([
+    {
+      name: 'an Anthropic agent on OpenAI',
+      agent: anthropicAgent,
+      provider: 'openAI',
+      model: 'gpt-5.6',
+      levers: { all: 'in-memory', openAI: '24h' } as const,
+      expected: '24h',
+    },
+    {
+      name: 'an Anthropic agent on OpenAI, from endpoints.all',
+      agent: anthropicAgent,
+      provider: 'openAI',
+      model: 'gpt-5.6',
+      levers: { all: '24h' } as const,
+      expected: '24h',
+    },
+    {
+      name: 'an Azure agent on OpenAI',
+      agent: () => openAIAgent(EModelEndpoint.azureOpenAI),
+      provider: 'openAI',
+      model: 'gpt-5.6',
+      levers: { openAI: 'in-memory', azure: '24h' } as const,
+      expected: 'in-memory',
+    },
+    {
+      name: 'an OpenAI agent on Azure OpenAI',
+      agent: () => openAIAgent(EModelEndpoint.openAI),
+      provider: 'azureOpenAI',
+      model: azureSummary,
+      levers: { openAI: '24h', azure: 'in-memory' } as const,
+      expected: 'in-memory',
+    },
+  ])(
+    "sends the target endpoint's retention for $name",
+    async ({ agent, provider, model, levers, expected }) => {
+      expect(await summaryRetention(agent(), provider, model, makeCacheConfig(levers))).toBe(
+        expected,
+      );
+    },
+  );
+
+  it.each([
+    {
+      name: 'an Azure agent on OpenAI',
+      agent: EModelEndpoint.azureOpenAI,
+      provider: 'openAI',
+      model: 'gpt-5.6',
+      levers: { azure: '24h' } as const,
+    },
+    {
+      name: 'an OpenAI agent on Azure OpenAI',
+      agent: EModelEndpoint.openAI,
+      provider: 'azureOpenAI',
+      model: azureSummary,
+      levers: { openAI: '24h' } as const,
+    },
+    {
+      name: 'an OpenAI agent on a custom endpoint',
+      agent: EModelEndpoint.openAI,
+      provider: 'Gateway',
+      model: 'gateway-model',
+      levers: { all: '24h', openAI: '24h' } as const,
+    },
+  ] as const)(
+    "leaves the agent's retention behind for $name",
+    async ({ agent, provider, model, levers }) => {
+      expect(
+        await summaryRetention(openAIAgent(agent), provider, model, makeCacheConfig(levers)),
+      ).toBeUndefined();
+    },
+  );
 });

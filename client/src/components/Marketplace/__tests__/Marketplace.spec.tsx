@@ -13,6 +13,7 @@ import InstallDialog from '../InstallDialog';
 import Marketplace from '../Marketplace';
 import Detail from '../Detail';
 
+let mockModerator = false;
 let mockCanShare = false;
 jest.mock('librechat-data-provider', () => {
   const actual = jest.requireActual('librechat-data-provider');
@@ -21,6 +22,8 @@ jest.mock('librechat-data-provider', () => {
     dataService: {
       ...actual.dataService,
       listListings: jest.fn(),
+      getReviewQueue: jest.fn(),
+      getReportedListings: jest.fn(),
       installListing: jest.fn(),
       getPromotedListings: jest.fn(),
       getListing: jest.fn(),
@@ -38,11 +41,11 @@ jest.mock('librechat-data-provider', () => {
 jest.mock('~/hooks', () => ({
   useMCPServerManager: () => ({
     availableMCPServers: [{ serverName: 'live', config: { customUserVars: { key: {} } } }],
-    getConfigDialogProps: () => null,
-    getServerStatusIconProps: () => ({ hasCustomUserVars: true }),
+    isInitializing: () => false,
+    getOAuthUrl: () => null,
   }),
   useDebounce: (value: unknown) => value,
-  useDocumentTitle: jest.fn(),
+  usePageTitle: jest.fn(),
   useHasAccess: () => true,
   useAuthContext: () => ({ user: { id: 'me' } }),
   useResourcePermissions: () => ({ hasPermission: () => mockCanShare }),
@@ -64,7 +67,7 @@ jest.mock('~/components/Sharing', () => ({
 jest.mock('~/data-provider', () => ({
   ...jest.requireActual('~/data-provider'),
   useMCPServersQuery: () => ({}),
-  useGetStartupConfig: () => ({ data: { marketplaceModerator: false } }),
+  useGetStartupConfig: () => ({ data: { marketplaceModerator: mockModerator } }),
 }));
 jest.mock('~/components/Agents/MarketplaceAdminSettings', () => ({
   __esModule: true,
@@ -74,7 +77,6 @@ jest.mock('~/components/Agents/AgentGrid', () => ({
   __esModule: true,
   default: ({ category }: { category: string }) => <p>{`v1 agents in ${category}`}</p>,
 }));
-jest.mock('~/components/MCP/ServerInitializationSection', () => () => null);
 jest.mock('~/components/MCP/MCPConfigDialog', () => () => null);
 
 const listing = (id: string, kind: TListingSummary['kind']): TListingSummary => ({
@@ -92,6 +94,8 @@ const listing = (id: string, kind: TListingSummary['kind']): TListingSummary => 
 });
 
 const mockService = dataService as unknown as Record<
+  | 'getReviewQueue'
+  | 'getReportedListings'
   | 'listListings'
   | 'installListing'
   | 'getPromotedListings'
@@ -120,12 +124,28 @@ const wrap = (ui: React.ReactElement) => {
 describe('Marketplace browse', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockModerator = false;
     mockService.getPromotedListings.mockResolvedValue({ items: [] });
     /* The install leaves the skill explicitly off on the server. */
     mockService.getSkillStates.mockResolvedValue({ 'skill-1': false });
     mockService.updateSkillStates.mockResolvedValue({ 'skill-1': true });
     mockService.getStartupConfig.mockResolvedValue({});
     mockService.getAgentCategories.mockResolvedValue([]);
+  });
+
+  it('announces waiting reviews beyond an empty pending page', async () => {
+    mockModerator = true;
+    mockService.listListings.mockResolvedValue({ items: [], nextCursor: null });
+    mockService.getReportedListings.mockResolvedValue({ items: [], nextCursor: null });
+    mockService.getReviewQueue
+      .mockResolvedValueOnce({ items: [], nextCursor: 'next' })
+      .mockResolvedValueOnce({ items: [{ versionId: 'v1' }], nextCursor: null });
+
+    wrap(<Marketplace />);
+    expect(screen.getByRole('link', { name: en.com_marketplace_review })).toBeInTheDocument();
+    expect(
+      await screen.findByRole('link', { name: /Review queue Items awaiting review/ }),
+    ).toBeInTheDocument();
   });
 
   it('asks for one kind when it is chosen and shows what comes back', async () => {
@@ -336,7 +356,7 @@ describe('Listing detail', () => {
         </QueryClientProvider>,
       );
 
-      expect(await screen.findByRole('button', { name: 'Configure live' })).toBeVisible();
+      expect(await screen.findByRole('button', { name: 'Connect live' })).toBeVisible();
       if (kind === 'agent') {
         expect(screen.getByRole('link', { name: 'Open agent settings' })).toHaveAttribute(
           'href',
@@ -407,10 +427,14 @@ describe('Listing detail', () => {
     expect(screen.getByText('search_docs')).toBeInTheDocument();
   });
 
-  const renderDetail = (mine: boolean, state: TListingSummary['state'] = 'published') => {
+  const renderDetail = (
+    mine: boolean,
+    state: TListingSummary['state'] = 'published',
+    visibility: TListingSummary['visibility'] = 'tenant',
+  ) => {
     mockCanShare = mine;
     mockService.getListing.mockResolvedValue({
-      listing: { ...listing('own', 'skill'), mine, state },
+      listing: { ...listing('own', 'skill'), mine, state, visibility },
       version: { version: 2, payload: {}, capabilities: [], requires: [] },
       versions: [{ version: 2 }],
     });
@@ -445,6 +469,15 @@ describe('Listing detail', () => {
 
     expect(await screen.findByText('Remove the API key')).toBeInTheDocument();
     expect(screen.getByText(en.com_marketplace_review_history)).toBeInTheDocument();
+  });
+
+  it('tells the author when an approval could not share the listing with all users', async () => {
+    mockService.getListingInstall.mockResolvedValue({ installed: false, updateAvailable: false });
+    mockService.getListingReviews.mockResolvedValue([
+      { versionId: 'v1', version: 1, state: 'approved', unshared: true },
+    ]);
+    renderDetail(true, 'published', 'private');
+    expect(await screen.findByText(en.com_marketplace_unshared)).toBeInTheDocument();
   });
 
   it('lets only the owner share a listing, whether or not it is listed', async () => {

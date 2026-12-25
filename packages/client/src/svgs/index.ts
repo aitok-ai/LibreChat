@@ -82,3 +82,4 @@ export { default as GoldMedal } from './GoldMedal';
 export { default as SilverMedal } from './SilverMedal';
 export { default as HomeIcon } from './HomeIcon';
 export { default as LeaderboardIcon } from './LeaderboardIcon';
+export { default as ScalewayIcon } from './ScalewayIcon';

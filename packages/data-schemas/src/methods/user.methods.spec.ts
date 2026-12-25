@@ -72,6 +72,29 @@ afterEach(() => {
 });
 
 describe('registration referrals', () => {
+  it('ignores a missing referrer without preventing registration', async () => {
+    const refBy = new mongoose.Types.ObjectId().toString();
+    const user = await methods.createUser(
+      { email: 'new@example.com', refBy },
+      undefined,
+      true,
+      true,
+    );
+    expect(user).toHaveProperty('refBy', '');
+  });
+
+  it('ignores referrers outside the registration tenant', async () => {
+    const owner = await User.create({ email: 'owner@example.com', tenantId: 'other' });
+    const user = await methods.createUser(
+      { email: 'new@example.com', refBy: String(owner._id) },
+      undefined,
+      true,
+      true,
+    );
+    expect(user).toHaveProperty('refBy', '');
+    expect((await User.findById(owner._id).lean())?.referrals).toEqual([]);
+  });
+
   it('keeps the referrer, following relation and referral count when creating a user', async () => {
     const referrer = await User.create({
       email: 'referrer@example.com',
@@ -187,6 +210,40 @@ describe('consumeBackupCode', () => {
     const cachedMethods = createUserMethods(mongoose, { getCache: () => cache });
     expect(await cachedMethods.consumeBackupCode(String(user._id), 'hash-a')).toBe(true);
     expect(cache.delete).toHaveBeenCalledWith('cached-user');
+  });
+});
+
+describe('consumeTOTPStep', () => {
+  const createTOTPUser = (fields: Partial<t.IUser> = {}) =>
+    User.create({ email: 'totp@example.com', totpSecret: 'secret-a', ...fields });
+
+  it('accepts one of two simultaneous uses of the same step', async () => {
+    const id = String((await createTOTPUser())._id);
+
+    const results = await Promise.all([
+      methods.consumeTOTPStep(id, 'secret-a', 100),
+      methods.consumeTOTPStep(id, 'secret-a', 100),
+    ]);
+
+    expect(results.sort()).toEqual([false, true]);
+  });
+
+  it('moves forward only, for the secret the step belongs to', async () => {
+    const id = String((await createTOTPUser({ totpLastStep: 100 }))._id);
+
+    expect(await methods.consumeTOTPStep(id, 'secret-a', 99)).toBe(false);
+    expect(await methods.consumeTOTPStep(id, 'secret-b', 101)).toBe(false);
+    expect(await methods.consumeTOTPStep(id, 'secret-a', 101)).toBe(true);
+    expect((await User.findById(id).select('+totpLastStep').lean())?.totpLastStep).toBe(101);
+  });
+
+  it('stays out of default and password-selecting reads', async () => {
+    const user = await createTOTPUser({ totpLastStep: 100 });
+
+    expect(await methods.getUserById(String(user._id))).not.toHaveProperty('totpLastStep');
+    expect(await methods.findUser({ email: user.email }, '+password')).not.toHaveProperty(
+      'totpLastStep',
+    );
   });
 });
 

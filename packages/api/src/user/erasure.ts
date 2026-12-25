@@ -1,7 +1,7 @@
 import mongoose from 'mongoose';
 import { randomUUID } from 'node:crypto';
 import { logger } from '@librechat/data-schemas';
-import { FileSources, getCodeEnvRefs } from 'librechat-data-provider';
+import { FileSources, getCodeEnvRefs, PrincipalType } from 'librechat-data-provider';
 import type { TCheckpointerConfig, TFileConfig, MCPOptions, TFile } from 'librechat-data-provider';
 import type { AllMethods, IMongoFile } from '@librechat/data-schemas';
 import type {
@@ -35,6 +35,8 @@ type ErasureMethods = Pick<
   | 'deleteLegacyAssistants'
   | 'deleteHandoffs'
   | 'deleteAllAgentApiKeys'
+  | 'deleteAllAgentKeyRuns'
+  | 'deleteConfig'
   | 'deleteConversationTags'
   | 'deleteAllUserMemories'
   | 'deleteUserPrompts'
@@ -48,6 +50,7 @@ type ErasureMethods = Pick<
   | 'findMCPServerViewerUserIds'
   | 'deleteActions'
   | 'deleteTokens'
+  | 'deleteUserIntegrationAccounts'
   | 'removeUserFromAllGroups'
   | 'deleteAclEntries'
   | 'deleteSchedulesByUser'
@@ -56,6 +59,8 @@ type ErasureMethods = Pick<
   | 'cancelUserToolFavoriteDeletion'
   | 'deleteRefreshTokenBridges'
   | 'deleteAllAgentQueuedTurnsForUser'
+  | 'deleteGrantsForPrincipal'
+  | 'deleteUserSkillUploadIntents'
 >;
 
 type OpenCheckpointDeletion = (
@@ -91,6 +96,8 @@ export interface UserErasureDeps extends ErasureMethods {
   eraseOwnerListings?: (userId: string, attempts?: number) => Promise<unknown>;
   /** Marketplace install rows of the user, with their listings' install counts. */
   deleteUserInstalls?: (userId: string) => Promise<unknown>;
+  /** Removes the account's stored avatar file, which no file record names; never throws. */
+  deleteAvatar?: () => Promise<void>;
 }
 
 /** The stored-file fields deletion reads, without the document members of the persisted model. */
@@ -161,23 +168,37 @@ interface ErasureCascade<File extends { file_id: string }> {
   deleteUserAgents: DeleteUserRecords;
   deleteLegacyAssistants: DeleteUserRecords;
   deleteHandoffs: DeleteUserRecords;
+  deleteAllAgentKeyRuns: DeleteUserRecords;
+  /** Removes the user's own config override; other principals' documents stay. */
+  deleteConfig(principalType: PrincipalType, principalId: string): Promise<unknown>;
   /** Marketplace listings the user owns are removed and their reports deleted; installs keep working. */
   eraseOwnerListings?: (userId: string, attempts?: number) => Promise<unknown>;
   /** Marketplace install rows of the user, with their listings' install counts. */
   deleteUserInstalls?: DeleteUserRecords;
   deleteUserPrompts: DeleteUserRecords;
   deleteUserSkills: DeleteUserRecords;
+  /** Removes the author's upload records, without orphaning a blob that only a record names. */
+  deleteUserSkillUploadIntents: DeleteUserRecords;
+  /** Removes the grants of one principal in one tenant scope; other principals' grants stay. */
+  deleteGrantsForPrincipal(
+    principalType: PrincipalType,
+    principalId: string,
+    options: { tenantId?: string },
+  ): Promise<unknown>;
   /** Unsets the user on skill revisions of skills that outlive them; the rest go with their skill. */
   scrubSkillRevisionUser: DeleteUserRecords;
   deleteUserArtifacts: DeleteUserRecords;
   deleteActions(filter: UserFilter): Promise<unknown>;
   deleteTokens(filter: { userId: string }): Promise<unknown>;
+  deleteUserIntegrationAccounts?(userId: string, tenantId?: string): Promise<unknown>;
   /** `tenantId` evicts the member's tenant-scoped group cache key outside its tenant context. */
   removeUserFromAllGroups(userId: string, tenantId?: string): Promise<unknown>;
   deleteSchedulesByUser: DeleteUserRecords;
   deleteSubscriptions: DeleteUserRecords;
   withdrawTokenConnections: DeleteUserRecords;
   onSessionsDeleted?: () => void;
+  /** Removes the account's stored avatar file, which no file record names; never throws. */
+  deleteAvatar?: () => Promise<void>;
   openCheckpointDeletion: OpenCheckpointDeletion;
   findUserErasableMCPServers(userId: string): Promise<{ id: string; serverName: string }[]>;
   deleteMCPServersWithAcl(ids: string[]): Promise<unknown>;
@@ -586,6 +607,9 @@ async function runErasure<File extends ErasureSnapshot>(
     deps.deleteAllUserMemories(userId),
     deps.deleteLegacyAssistants(userId),
     deps.deleteHandoffs(userId),
+    deps.deleteAllAgentKeyRuns(userId),
+    deps.deleteConfig(PrincipalType.USER, userId),
+    deps.deleteGrantsForPrincipal(PrincipalType.USER, userId, { tenantId }),
   ]);
   await deps.deleteSharedLinks(userId);
   await deps.eraseOwnerListings?.(userId, params.reportRecountAttempts);
@@ -594,10 +618,12 @@ async function runErasure<File extends ErasureSnapshot>(
   await ownership.deleteAllAgentApiKeys(userId);
   await deps.deleteUserPrompts(userId);
   await deps.deleteUserSkills(userId);
+  await deps.deleteUserSkillUploadIntents(userId);
   await deps.scrubSkillRevisionUser(userId);
   await deps.deleteUserArtifacts(userId);
   await deleteUserMCPServers(userId, deps, tenantId);
   await deps.deleteActions({ user: userId });
+  await deps.deleteUserIntegrationAccounts?.(userId, tenantId);
   await deps.deleteTokens({ userId });
   await deps.removeUserFromAllGroups(userId, tenantId);
   /** Before the access entries, so a failure in between leaves no usable connection unowned. */
@@ -605,4 +631,6 @@ async function runErasure<File extends ErasureSnapshot>(
   await ownership.deleteAclEntriesForUser(userId);
   await deps.deleteSchedulesByUser(userId);
   await deps.deleteSubscriptions(userId);
+  /** Last, so an earlier failure leaves the retained account with its picture. */
+  await deps.deleteAvatar?.();
 }

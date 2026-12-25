@@ -11,8 +11,10 @@ import {
   SelectProvider,
   useSelectStore,
 } from '@ariakit/react';
+import EmptyState from './EmptyState';
 import './AnimatePopover.css';
 import { JSX } from 'react/jsx-runtime';
+import { useDialogDepth, usePopoverZIndex } from './OriginalDialog';
 import useHeldEscape from '~/hooks/useHeldEscape';
 import { cn, disabledFillClasses } from '~/utils';
 
@@ -109,6 +111,8 @@ export default function MultiSelect<T extends string>({
   onOpenChange,
 }: MultiSelectProps<T>): JSX.Element {
   const selectRef = useRef<HTMLButtonElement>(null);
+  const inDialog = useDialogDepth() > 0;
+  const popoverZIndex = usePopoverZIndex();
   const [isPopoverOpen, setIsPopoverOpen] = useState(false);
   const [search, setSearch] = useState('');
   const visibleItems = items.filter((item) =>
@@ -155,7 +159,7 @@ export default function MultiSelect<T extends string>({
           data-state={isPopoverOpen ? 'open' : 'closed'}
           className={cn(
             'flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-sm',
-            'bg-surface-tertiary text-text-primary hover:bg-surface-hover shadow-xs hover:cursor-pointer',
+            'bg-surface-tertiary text-text-primary hover:bg-surface-hover popup-open:bg-surface-hover shadow-xs hover:cursor-pointer',
             'disabled:hover:bg-surface-tertiary disabled:cursor-not-allowed disabled:opacity-60',
             disabledFillClasses,
             'focus-visible:ring-focus-control outline-hidden focus-visible:ring-2 focus-visible:outline-hidden',
@@ -181,7 +185,10 @@ export default function MultiSelect<T extends string>({
           aria-label={label || placeholder}
           gutter={4}
           sameWidth
-          modal
+          /* A dialog traps focus inside its own DOM, so it takes focus back from a list portaled
+             out of it. Inside one the list renders in place, as `Dropdown` does. */
+          modal={!inDialog}
+          style={{ zIndex: inDialog ? popoverZIndex : undefined }}
           unmountOnHide
           finalFocus={selectRef}
           className={cn(
@@ -258,8 +265,8 @@ export default function MultiSelect<T extends string>({
             })}
           </SelectList>
           {visibleItems.length === 0 && searchEmptyText && (
-            <div role="status" className="text-text-secondary px-4 py-3 text-sm">
-              {searchEmptyText}
+            <div role="status">
+              <EmptyState icon={Search} title={searchEmptyText} />
             </div>
           )}
         </SelectPopover>

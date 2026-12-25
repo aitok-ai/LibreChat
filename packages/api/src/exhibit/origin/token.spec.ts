@@ -1,4 +1,4 @@
-import type { ViewTokens, PersonGrant, LinkGrant } from './token';
+import type { ChatGrant, ViewTokens, PersonGrant, LinkGrant, SlotGrant } from './token';
 import { createViewTokens } from './token';
 
 const HOUR = 3_600_000;
@@ -21,6 +21,14 @@ const linkGrant: LinkGrant = {
   tenantId: 'acme',
 };
 
+const chatGrant: ChatGrant = {
+  shareId: 'share_'.repeat(3),
+  artifactId: 'artifact_1',
+  version: 3,
+  tenantId: 'acme',
+  reader: { userId: 'viewer_1', credentials: 5, tenantId: 'other' },
+};
+
 const create = (current?: string, previous?: string): ViewTokens => {
   const tokens = createViewTokens({ current, previous });
   if (!tokens) {
@@ -30,6 +38,39 @@ const create = (current?: string, previous?: string): ViewTokens => {
 };
 
 describe('createViewTokens', () => {
+  it('gives back what was signed for a shared chat, with and without an account', () => {
+    const tokens = create(key);
+    const { reader: _reader, tenantId: _tenant, ...visitor } = chatGrant;
+    const noTenant = { ...visitor, reader: { userId: 'viewer_1', credentials: 0 } };
+    for (const one of [chatGrant, visitor, noTenant]) {
+      const { token } = tokens.sign(one);
+      expect(tokens.verify(token)).toEqual(one);
+      expect(token.length).toBeLessThan(1024);
+    }
+  });
+
+  it('takes no form of address for another, whatever the ids in it are', () => {
+    const tokens = create(key);
+    const asPerson = { userId: 'viewer_1', credentials: 5, artifactId: 'chat', version: 1 };
+    const asLink = { ...linkGrant, linkId: 'chat', artifactId: 'chat' };
+    const asChat = { ...chatGrant, shareId: 'link', artifactId: 'link' };
+    for (const one of [asPerson, asLink, asChat]) {
+      expect(tokens.verify(tokens.sign(one).token)).toEqual(one);
+    }
+  });
+
+  it('marks a live version in every form of address', () => {
+    const tokens = create(key);
+    for (const one of [grant, linkGrant, chatGrant]) {
+      const { token } = tokens.sign({ ...one, live: true });
+      expect(tokens.verify(token)).toEqual({ ...one, live: true });
+      expect(token).not.toBe(tokens.sign(one).token);
+      expect(token.length).toBeLessThan(1024);
+    }
+    const named = { userId: 'viewer_1', credentials: 5, artifactId: 'live', version: 1 };
+    expect(tokens.verify(tokens.sign(named).token)).toEqual(named);
+  });
+
   it('gives back what was signed, with and without a tenant', () => {
     const tokens = create(key);
     expect(tokens.verify(tokens.sign(grant).token)).toEqual(grant);
@@ -78,6 +119,40 @@ describe('createViewTokens', () => {
   it('tells the page nothing about the link it was opened with', () => {
     for (const part of create(key).sign(linkGrant).token.split('.')) {
       expect(Buffer.from(part, 'base64url').toString('latin1')).not.toMatch(/link|artifact|acme/);
+    }
+  });
+
+  it('gives back what was signed for a place in a page, and takes no ticket for an address', () => {
+    const tokens = create(key);
+    const live: PersonGrant = { ...grant, live: true };
+    const untenanted: LinkGrant = { ...linkGrant };
+    delete untenanted.tenantId;
+    for (const outer of [grant, linkGrant, chatGrant, live, untenanted]) {
+      const page = tokens.sign(outer, START);
+      const ticket = { outer, slot: 'sales', expires: page.expiresAt.getTime() };
+      const { tenantId } = outer;
+      const shown: SlotGrant = {
+        ...ticket,
+        artifactId: 'artifact_2',
+        version: 7,
+        ...(tenantId !== undefined && { tenantId }),
+      };
+      /** Late, when a new address for the page would last an hour longer. */
+      const late = ticket.expires - 1;
+      const { token, expiresAt } = tokens.sign(shown, late);
+      const proof = tokens.signTicket(page.token, 'sales', late) ?? '';
+      expect(expiresAt).toEqual(page.expiresAt);
+      expect(tokens.verify(token, START)).toEqual(shown);
+      expect(tokens.verifyTicket(proof, START)).toEqual(ticket);
+      expect(tokens.verifyTicket(token, START)).toBeUndefined();
+      expect(tokens.verify(proof, START)).toBeUndefined();
+      expect(tokens.verifyTicket(page.token, START)).toBeUndefined();
+      for (const none of [token, proof, 'x']) {
+        expect(tokens.signTicket(none, 'sales', START)).toBeUndefined();
+      }
+      expect(tokens.verify(token, ticket.expires)).toBeUndefined();
+      expect(tokens.verifyTicket(proof, ticket.expires)).toBeUndefined();
+      expect(tokens.signTicket(page.token, 'sales', ticket.expires)).toBeUndefined();
     }
   });
 

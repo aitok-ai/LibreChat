@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { Flag, SearchX, ArrowLeft } from 'lucide-react';
 import { ListingErrorCodes } from 'librechat-data-provider';
 import { Link, useParams, useLocation } from 'react-router-dom';
+import { History, Flag, SearchX, ArrowLeft } from 'lucide-react';
 import { ResourceType, PermissionBits } from 'librechat-data-provider';
 import {
   Chip,
@@ -10,6 +10,7 @@ import {
   Button,
   Skeleton,
   EmptyState,
+  SectionIcons,
   InfoHoverCard,
   TooltipAnchor,
 } from '@librechat/client';
@@ -24,15 +25,16 @@ import {
   useListingReviewsQuery,
   invalidateListings,
 } from '~/data-provider';
+import { useAuthContext, useLocalize, useResourcePermissions } from '~/hooks';
 import { MARKETPLACE_PATH } from '~/components/Workspace/paths';
 import { GenericGrantAccessDialog } from '~/components/Sharing';
 import ModerationActions, { JobStatus } from './Review/Actions';
 import { KINDS, STATES, errorCode, formatCount } from './meta';
-import { useLocalize, useResourcePermissions } from '~/hooks';
 import OpenSidebar from '~/components/Chat/Menus/OpenSidebar';
 import useDrawerViewport from '~/hooks/Nav/useDrawerViewport';
 import { usePublishAccess } from './Publish';
 import InstallDialog from './InstallDialog';
+import { viewerSummary } from './Listings';
 import { Payload } from './Review/Content';
 import Dependencies from './Dependencies';
 import ReportDialog from './ReportDialog';
@@ -112,6 +114,16 @@ function ReviewHistory({ id }: { id: string }) {
   );
 }
 
+/** Tells the owner when the approval could not share the listing with all users as they asked. */
+function UnsharedNotice({ id }: { id: string }) {
+  const localize = useLocalize();
+  const { data } = useListingReviewsQuery(id);
+  if (!data?.some((review) => review.unshared === true)) {
+    return null;
+  }
+  return <Alert variant="warning">{localize('com_marketplace_unshared')}</Alert>;
+}
+
 function Body({ detail }: { detail: TListingDetail }) {
   const localize = useLocalize();
   const queryClient = useQueryClient();
@@ -122,6 +134,7 @@ function Body({ detail }: { detail: TListingDetail }) {
   const [reporting, setReporting] = useState(false);
   const { data: config } = useGetStartupConfig();
   const moderator = config?.marketplaceModerator === true;
+  const { user } = useAuthContext();
   const status = useListingInstallQuery(listing.id, undefined, listing.kind);
   const installed = status.data?.installed === true;
   /** Any install record, usable or not (disabled by a takedown, orphaned, pending), can be removed. */
@@ -129,7 +142,8 @@ function Body({ detail }: { detail: TListingDetail }) {
   const recordState = status.data?.state ? INSTALL_STATES[status.data.state] : null;
   const offered = listing.state === 'published';
   const stateKey = STATES[listing.state];
-  const { icon: Icon, one } = KINDS[listing.kind];
+  const { section, one } = KINDS[listing.kind];
+  const Icon = SectionIcons[section];
   const connecting = installed && status.data?.state === 'needs_auth';
   const author = listing.author?.name;
   const isOwner = listing.mine === true;
@@ -246,6 +260,7 @@ function Body({ detail }: { detail: TListingDetail }) {
             : localize('com_marketplace_removed_reason', { 0: detail.removal.reason })}
         </Alert>
       )}
+      {isOwner && offered && listing.visibility !== 'tenant' && <UnsharedNotice id={listing.id} />}
       {moderator && <JobStatus id={listing.id} enabled={listing.state === 'removed'} />}
       {status.isError && (
         <Alert variant="error">
@@ -260,7 +275,9 @@ function Body({ detail }: { detail: TListingDetail }) {
       )}
       <Section id="marketplace-overview" title={localize('com_marketplace_overview')}>
         <div className="flex flex-col gap-3">
-          <p className="text-text-primary text-sm break-words">{listing.card.summary}</p>
+          <p className="text-text-primary text-sm break-words">
+            {viewerSummary(listing, user?.name)}
+          </p>
           {version != null && listing.state !== 'removed' && (
             <p className="text-text-secondary flex items-center gap-1 text-xs">
               <span>{localize('com_marketplace_third_party_label')}</span>
@@ -268,7 +285,7 @@ function Body({ detail }: { detail: TListingDetail }) {
             </p>
           )}
           {version == null && (
-            <p className="text-text-secondary text-sm">{localize('com_marketplace_no_version')}</p>
+            <EmptyState icon={History} title={localize('com_marketplace_no_version')} />
           )}
         </div>
       </Section>
@@ -394,11 +411,7 @@ export default function Detail() {
       <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col px-4 py-4 md:px-6">
         <Back />
         <div className="flex flex-1 items-center justify-center">
-          <EmptyState
-            icon={SearchX}
-            title={localize('com_marketplace_error_not_found')}
-            className="min-h-64"
-          />
+          <EmptyState icon={SearchX} title={localize('com_marketplace_error_not_found')} />
         </div>
       </div>
     );

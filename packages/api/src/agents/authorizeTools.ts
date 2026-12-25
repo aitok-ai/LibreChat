@@ -4,8 +4,9 @@ import {
   Constants,
   isActionTool,
   splitMCPToolKey,
-  buildServerNameAliases,
   AgentCapabilities,
+  isAgentToolResourceKey,
+  buildServerNameAliases,
 } from 'librechat-data-provider';
 import type { AgentMCPGrant } from '@librechat/data-schemas';
 import type { ParsedServerConfig } from '~/mcp/types';
@@ -96,7 +97,14 @@ export async function authorizeAgentTools(
     const action = typeof tool === 'string' && isActionTool(tool);
     const mcp = tool?.includes(Constants.mcp_delimiter) && !action;
     if (!mcp) {
-      if (availableTools[tool] || systemTools.has(tool) || action) filtered.push(tool);
+      if (
+        Object.prototype.hasOwnProperty.call(availableTools, tool) ||
+        systemTools.has(tool) ||
+        /** Attaching a file records its resource name in `tools`; the name alone loads no tool. */
+        isAgentToolResourceKey(tool) ||
+        action
+      )
+        filtered.push(tool);
       continue;
     }
     if (!canUse) {

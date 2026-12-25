@@ -1,11 +1,10 @@
 import { isIP } from 'node:net';
 import { EventEmitter } from 'events';
 import { logger } from '@librechat/data-schemas';
+import { fetch as undiciFetch, Agent } from 'undici';
 import { MCP_UI_EXTENSION_ID } from 'librechat-data-provider';
-import { fetch as undiciFetch, Agent, ProxyAgent } from 'undici';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
-import { WebSocketClientTransport } from '@modelcontextprotocol/sdk/client/websocket.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {
   StdioClientTransport,
@@ -27,6 +26,7 @@ import type { TMCPAppOperationLimits } from 'librechat-data-provider';
 import type { MCPClientCapabilityProfile } from './capabilities';
 import type { MCPRequestScopeRunner } from './signal';
 import type { MCPOAuthTokens } from './oauth/types';
+import type { MCPServerProxy } from './proxy';
 import type { CycleState } from './cycles';
 import type * as t from './types';
 import {
@@ -39,7 +39,18 @@ import {
   isMCPServerRefusal,
   isMCPInitializationError,
   MCPOAuthDeferredError,
+  markSseOpenRejection,
+  isSseOpenFailure,
 } from './errors';
+import {
+  getServerProxy,
+  getProxyConnect,
+  isUncheckedName,
+  createProxyAgent,
+  assertProxyAllowed,
+  usesCheckedAddress,
+  reportUnresolvedTarget,
+} from './proxy';
 import {
   withMCPRequestSignal,
   getMCPDispatchSignal,
@@ -48,15 +59,22 @@ import {
   captureMCPRequestScope,
 } from './signal';
 import {
+  isSSRFTarget,
+  resolveHostnameSSRF,
+  createSSRFSafeDispatcher,
+  createSSRFSafeProxyAgent,
+  createSSRFSafeUndiciConnect,
+} from '~/auth';
+import {
   createMCPAppSSEEventGuard,
   getMCPAppOperationLimits,
   guardMCPAppSSEEvents,
 } from './apps/budget';
 import { MCP_APPS_CAPABILITY_PROFILE, STANDARD_MCP_CAPABILITY_PROFILE } from './capabilities';
-import { createSSRFSafeUndiciConnect, isSSRFTarget, resolveHostnameSSRF } from '~/auth';
 import { projectMCPAppRuntimeTarget, type MCPAppRuntimeTarget } from './apps/binding';
 import { assertToolApprovalTransportEpoch } from '~/tools/approval';
 import { reserveMCPToolsChangedRevision } from './toolsChanged';
+import { DispatchedWebSocketTransport } from './websocket';
 import { isOAuthServer, isToolAllowed } from './utils';
 import { runOutsideTracing } from '~/utils/tracing';
 import { MCPRequestQuiescedError } from './request';
@@ -71,7 +89,7 @@ import { RESOURCE_MIME_TYPE } from './apps';
 import { mcpConfig } from './mcpConfig';
 
 type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
-type ManagedDispatcher = Agent | ProxyAgent;
+type ManagedDispatcher = Agent | ReturnType<typeof createProxyAgent>;
 type ParsedIP = { version: 4 | 6; bits: 32 | 128; value: bigint };
 type MCPTool = MCPListToolsResult['tools'][number];
 
@@ -105,12 +123,10 @@ function getToolsListBudgetExceededReason(
 }
 
 type MCPProxyConfig =
-  | {
-      type: 'explicit';
-      proxyUrl: string;
-    }
+  | ({ type: 'explicit' } & MCPServerProxy)
   | {
       type: 'env';
+      proxyUrl?: undefined;
       httpProxy?: string;
       httpsProxy?: string;
       noProxy?: string;
@@ -701,11 +717,10 @@ function getTrimmedEnv(...keys: string[]): string | undefined {
   return undefined;
 }
 
-function getMCPProxyConfig(options: t.MCPOptions): MCPProxyConfig | undefined {
-  const configuredProxy =
-    'proxy' in options && typeof options.proxy === 'string' ? options.proxy.trim() : '';
+function getMCPProxyConfig(options: t.ParsedServerConfig): MCPProxyConfig | undefined {
+  const configuredProxy = getServerProxy(options);
   if (configuredProxy) {
-    return { type: 'explicit', proxyUrl: configuredProxy };
+    return { type: 'explicit', ...configuredProxy };
   }
 
   const libreChatProxy = process.env.PROXY?.trim() ?? '';
@@ -957,12 +972,25 @@ function createMCPDispatcher(options: {
   bodyTimeout: number;
   headersTimeout: number;
   proxyUrl?: string;
+  proxyConnect?: ReturnType<typeof createSSRFSafeUndiciConnect>;
+  /** Gives the proxy an address checked here against `allowedAddresses`, not the host name. */
+  checkedAddress?: boolean;
+  allowedAddresses?: string[] | null;
   keepAliveTimeout?: number;
   keepAliveMaxTimeout?: number;
   connect?: ReturnType<typeof createSSRFSafeUndiciConnect>;
 }): ManagedDispatcher {
-  const { bodyTimeout, headersTimeout, proxyUrl, keepAliveTimeout, keepAliveMaxTimeout, connect } =
-    options;
+  const {
+    bodyTimeout,
+    headersTimeout,
+    proxyUrl,
+    proxyConnect,
+    checkedAddress,
+    allowedAddresses,
+    keepAliveTimeout,
+    keepAliveMaxTimeout,
+    connect,
+  } = options;
 
   const baseOptions = {
     bodyTimeout,
@@ -972,11 +1000,19 @@ function createMCPDispatcher(options: {
   };
 
   if (proxyUrl) {
-    return new ProxyAgent({
-      uri: proxyUrl,
-      ...baseOptions,
-      ...getTunnelOptions(baseOptions),
-    });
+    if (checkedAddress) {
+      return createSSRFSafeProxyAgent(
+        proxyUrl,
+        allowedAddresses,
+        { ...baseOptions, ...(proxyConnect != null ? { proxyTls: proxyConnect } : {}) },
+        null,
+        reportUnresolvedTarget,
+      );
+    }
+    return createProxyAgent(
+      { uri: proxyUrl, ...baseOptions, ...getTunnelOptions(baseOptions) },
+      proxyConnect,
+    );
   }
 
   return new Agent({
@@ -1001,15 +1037,17 @@ async function assertProxiedRequestTargetAllowed(
   if (isAddressAllowed(targetUrl.hostname, allowedAddresses, port)) {
     return;
   }
-  if (!parseIPLiteral(targetUrl.hostname)) {
+  const isLiteral = parseIPLiteral(targetUrl.hostname) != null;
+  if (isUncheckedName(proxyUrl, targetUrl, allowedAddresses)) {
     throw new Error(
       `SSRF protection: proxied MCP request target "${targetUrl.hostname}" must be an IP literal or an explicitly allowed host`,
     );
   }
 
+  /** The dispatcher looks a name up when it opens the tunnel, and checks that answer. */
   const isBlockedTarget =
     isSSRFTarget(targetUrl.hostname, allowedAddresses, port) ||
-    (await resolveHostnameSSRF(targetUrl.hostname, allowedAddresses, port));
+    (isLiteral && (await resolveHostnameSSRF(targetUrl.hostname, allowedAddresses, port)));
 
   if (!isBlockedTarget) {
     return;
@@ -1099,6 +1137,9 @@ type MCPListToolsResult = Awaited<ReturnType<Client['listTools']>>;
 export interface MCPToolsSnapshot {
   tools: MCPListToolsResult['tools'];
   complete: boolean;
+  /** Set when no tool of the server says whether it reads or changes something. Counts the ones
+   * that the filter leaves out, and is unset for a list that a budget has cut. */
+  silent?: true;
   /** Authentication rejection observed by this exact catalog read. */
   authenticationError?: unknown;
   /** What ended this read on a connection that never gave a full list. Unset when the caller
@@ -1135,6 +1176,8 @@ export class MCPConnection extends EventEmitter {
   private reconnectAttempts = 0;
   /** Set once per transport, so only the first of a conflict's repeat reports escalates. */
   private reportedStandaloneSseConflict = false;
+  /** Set once per transport, so an SSE stream that keeps failing to open warns only once. */
+  private reportedSseOpenFailure = false;
   private agents: Dispatcher[] = [];
   private readonly userId?: string;
   private lastConnectionCheckAt: number = 0;
@@ -1170,6 +1213,7 @@ export class MCPConnection extends EventEmitter {
     epoch: number;
     generation: number;
     tools: MCPListToolsResult['tools'];
+    silent?: true;
     publicationRevision?: string;
   } | null = null;
 
@@ -1432,10 +1476,14 @@ export class MCPConnection extends EventEmitter {
       const proxyUrl = getProxyUrlForRequest(proxyConfig, targetUrlString);
       const targetPort = getUrlPort(targetUrlString);
       const needsSSRFConnect = !proxyUrl && (useSSRFProtection || forceSafeDirectConnect);
+      const checkedAddress =
+        useSSRFProtection &&
+        usesCheckedAddress(proxyUrl, targetUrlString, dispatcherAllowedAddresses);
+      const connectPolicy = needsSSRFConnect ? targetPort : 'open';
       const key = [
         bodyTimeout,
         proxyUrl ?? 'direct',
-        needsSSRFConnect ? targetPort : 'open',
+        checkedAddress ? 'checked' : connectPolicy,
         forceSafeDirectConnect ? 'redirect' : 'configured',
       ].join(':');
       const existingAgent = requestDispatchers.get(key);
@@ -1450,6 +1498,9 @@ export class MCPConnection extends EventEmitter {
         bodyTimeout,
         headersTimeout: effectiveTimeout,
         proxyUrl,
+        proxyConnect: getProxyConnect(proxyConfig, allowedAddresses),
+        checkedAddress,
+        allowedAddresses: dispatcherAllowedAddresses,
         ...(connect != null ? { connect } : {}),
       });
       requestDispatchers.set(key, agent);
@@ -1510,6 +1561,7 @@ export class MCPConnection extends EventEmitter {
       );
       const originalOrigin = new URL(currentUrlString).origin;
       for (let redirects = 0; ; redirects++) {
+        assertProxyAllowed(proxyConfig, allowedAddresses);
         await assertProxiedRequestTargetAllowed(
           currentUrlString,
           proxyConfig,
@@ -1535,7 +1587,15 @@ export class MCPConnection extends EventEmitter {
         }
         // No await may separate this cutoff from network admission.
         if (reauthorize) assertDispatch?.(admissionSignal);
-        const response = await undiciFetch(currentUrlString, currentInit);
+        const response = await undiciFetch(currentUrlString, currentInit).catch((error) => {
+          /**
+           * Streamable HTTP issues `GET` only to open or resume an SSE stream, so this is a
+           * stream that never opened. `transport.onerror` receives it exactly as it does a
+           * failed `POST`; marking it here is what lets the two be told apart.
+           */
+          if (guardStreamableHTTPResponses && isGet) markSseOpenRejection(error);
+          throw error;
+        });
         if (
           (rejectDirectBearerAuthentication || (reportRejection && reauthorize)) &&
           (response.status === 401 || response.status === 403)
@@ -1773,27 +1833,25 @@ export class MCPConnection extends EventEmitter {
           }
           this.url = options.url;
           /**
-           * SSRF pre-check: always validate resolved IPs for WebSocket, regardless
-           * of allowlist configuration. Allowlisting a domain grants trust to that
-           * name, not to whatever IP it resolves to at runtime (DNS rebinding).
+           * Always validate resolved IPs for WebSocket, regardless of allowlist
+           * configuration. Allowlisting a domain grants trust to that name, not to
+           * whatever IP it resolves to at runtime (DNS rebinding).
            *
-           * Note: WebSocketClientTransport does its own DNS resolution, creating a
-           * small TOCTOU window. This is an SDK limitation — the transport accepts
-           * only a URL with no custom DNS lookup hook.
+           * This check covers IP literals, which need no lookup, and names a blocked
+           * host early. The dispatcher repeats it on the address the socket uses.
            */
           const wsUrl = new URL(options.url);
           const wsHostname = wsUrl.hostname;
-          const isSSRF = await resolveHostnameSSRF(
-            wsHostname,
-            this.allowedAddresses,
-            getUrlPort(wsUrl),
-          );
+          const wsPort = getUrlPort(wsUrl);
+          const isSSRF = await resolveHostnameSSRF(wsHostname, this.allowedAddresses, wsPort);
           if (isSSRF) {
             throw new Error(
               `SSRF protection: WebSocket host "${wsHostname}" resolved to a private/reserved IP address`,
             );
           }
-          return new WebSocketClientTransport(new URL(options.url));
+          const agent = createSSRFSafeDispatcher(this.allowedAddresses);
+          this.agents.push(agent);
+          return new DispatchedWebSocketTransport(wsUrl, agent);
         }
 
         case 'sse': {
@@ -1820,7 +1878,11 @@ export class MCPConnection extends EventEmitter {
           const getSSEDispatcher = (targetUrlString: string): ManagedDispatcher => {
             const proxyUrl = getProxyUrlForRequest(this.proxyConfig, targetUrlString);
             const targetPort = getUrlPort(targetUrlString);
-            const key = `${proxyUrl ?? 'direct'}:${this.useSSRFProtection && !proxyUrl ? targetPort : 'open'}`;
+            const checkedAddress =
+              this.useSSRFProtection &&
+              usesCheckedAddress(proxyUrl, targetUrlString, this.allowedAddresses);
+            const connectPolicy = this.useSSRFProtection && !proxyUrl ? targetPort : 'open';
+            const key = `${proxyUrl ?? 'direct'}:${checkedAddress ? 'checked' : connectPolicy}`;
             const existingAgent = sseAgents.get(key);
             if (existingAgent) {
               return existingAgent;
@@ -1836,6 +1898,9 @@ export class MCPConnection extends EventEmitter {
               keepAliveTimeout: sseTimeout,
               keepAliveMaxTimeout: sseTimeout * 2,
               proxyUrl,
+              proxyConnect: getProxyConnect(this.proxyConfig, this.allowedAddresses),
+              checkedAddress,
+              allowedAddresses: this.allowedAddresses,
               ...(connect != null ? { connect } : {}),
             });
             sseAgents.set(key, agent);
@@ -1861,6 +1926,7 @@ export class MCPConnection extends EventEmitter {
                     url as UndiciRequestInfo,
                     init as UndiciRequestInit,
                   );
+                  assertProxyAllowed(this.proxyConfig, this.allowedAddresses);
                   await assertProxiedRequestTargetAllowed(
                     urlString,
                     this.proxyConfig,
@@ -2285,6 +2351,7 @@ export class MCPConnection extends EventEmitter {
         epoch: refreshEpoch,
         generation: targetGeneration,
         tools: snapshot.tools,
+        ...(snapshot.silent && { silent: snapshot.silent }),
         publicationRevision: snapshot.publicationRevision,
       };
       this.dispatchToolsChanged(snapshot.tools, snapshot.publicationRevision);
@@ -2607,6 +2674,7 @@ export class MCPConnection extends EventEmitter {
 
   private setupTransportErrorHandlers(transport: Transport): void {
     this.reportedStandaloneSseConflict = false;
+    this.reportedSseOpenFailure = false;
     const transportCredentialSetId = this.oauthTokens?.credential_set_id ?? null;
     this.transportCredentialSetId = transportCredentialSetId;
     this.transportApprovalEpoch = this.currentApprovalEpoch;
@@ -2713,6 +2781,7 @@ export class MCPConnection extends EventEmitter {
         isTransient,
       } = extractSSEErrorMessage(error);
 
+      let sessionLost = false;
       if (errorCode === 400 || errorCode === 404 || errorCode === 405 || errorCode === 406) {
         const hasSession =
           'sessionId' in transport &&
@@ -2727,6 +2796,7 @@ export class MCPConnection extends EventEmitter {
         }
 
         if (hasSession) {
+          sessionLost = true;
           logger.warn(
             `${this.getLogPrefix()} ${errorCode} with active session — session lost, triggering reconnection.`,
           );
@@ -2744,6 +2814,32 @@ export class MCPConnection extends EventEmitter {
         this.lastConnectionCheckCredentialSetId = transportCredentialSetId;
         this.connectionState = 'error';
         this.emit('oauthError', error);
+        return;
+      }
+
+      /**
+       * A stream that could not be opened leaves the session where it was: requests and their
+       * responses travel over `POST`, and nothing here says the server dropped the session.
+       * Rebuilding would close the transport under every call in flight to chase a stream the
+       * next session is no likelier to get — a gateway that cannot carry it fails each one the
+       * same way, on a loop.
+       *
+       * A stream that had been open is the SDK's to reopen; once it gives up, its "Maximum
+       * reconnection attempts" announcement still falls through to the rebuild below.
+       */
+      if (!sessionLost && isSseOpenFailure(error)) {
+        if (this.reportedSseOpenFailure) {
+          logger.debug(`${this.getLogPrefix()} SSE stream still could not be opened`);
+          return;
+        }
+
+        this.reportedSseOpenFailure = true;
+        logger.warn(
+          `${this.getLogPrefix()} SSE stream could not be opened; keeping the session. Requests ` +
+            `are unaffected, but server-initiated messages are not delivered. A gateway in front ` +
+            `of the server should pass the stream through or answer 405.`,
+          { code: errorCode, isTransient },
+        );
         return;
       }
 
@@ -2938,6 +3034,7 @@ export class MCPConnection extends EventEmitter {
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
     let totalBytes = 0;
+    let hinted = false;
     const snapshot = (complete: boolean, authenticationError?: unknown): MCPToolsSnapshot => {
       this.hasListedTools ||= complete;
       return {
@@ -2995,6 +3092,8 @@ export class MCPConnection extends EventEmitter {
       }
 
       for (const tool of result.tools) {
+        const { readOnlyHint, destructiveHint } = tool.annotations ?? {};
+        hinted ||= readOnlyHint != null || destructiveHint != null;
         if (!isToolAllowed(tool.name, this.options.toolFilter)) {
           continue;
         }
@@ -3015,7 +3114,7 @@ export class MCPConnection extends EventEmitter {
 
       const { nextCursor } = result;
       if (nextCursor == null) {
-        return snapshot(true);
+        return { ...snapshot(true), ...(!hinted && { silent: true }) };
       }
 
       const nextPageBudget = getToolsListBudgetExceededReason(
@@ -3139,6 +3238,7 @@ export class MCPConnection extends EventEmitter {
       return {
         tools: published.tools,
         complete: true,
+        ...(published.silent && { silent: published.silent }),
         publicationRevision: published.publicationRevision,
       };
     }

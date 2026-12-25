@@ -14,6 +14,12 @@ export type ArtifactKind = 'html' | 'react' | 'document' | 'diagram';
  */
 export type ArtifactAudience = 'owner' | 'users' | 'groups' | 'everyone' | 'link';
 
+/** The version that an artifact was copied from. It may be gone, or closed to whoever has the copy. */
+export interface ArtifactSource {
+  artifactId: string;
+  number: number;
+}
+
 export interface IArtifact {
   /** Public id. Version and blob rows reference it so they can be read in parallel with the row. */
   artifactId: string;
@@ -24,11 +30,15 @@ export interface IArtifact {
   kind: ArtifactKind;
   /** Number of the live version. `0` only until the first version is published. */
   currentVersion: number;
+  /** Whether the page of the live version may make calls. */
+  isLive?: boolean;
   /** Highest version number handed to a writer, published or not. */
   lastNumber: number;
   /** Guards title and description edits; publishing is guarded by `currentVersion`. */
   revision: number;
   archivedAt?: Date;
+  /** Only for its author: others may not know that the source exists. */
+  copiedFrom?: ArtifactSource;
   /**
    * When the sweep looks whether anyone has access, set by the call that creates the artifact and
    * gone once it looked. Nobody has when that call ended before it recorded the owner.
@@ -46,6 +56,12 @@ export interface IArtifactFile {
   size: number;
   sha256: string;
   blobId: Types.ObjectId;
+  /**
+   * Made from the other files and shown in their place. It is an entry here and not in a list of its
+   * own, since the collector deletes content that no version names in `files`. Its path can be that
+   * of a source, so a lookup by path has to choose between the two.
+   */
+  built?: true;
 }
 
 /**
@@ -63,6 +79,31 @@ export interface ArtifactOrigin {
   reason?: string;
 }
 
+/**
+ * What makes a version a live one: its page may make calls, or shows an artifact that may. It is
+ * served more strictly.
+ */
+export interface ArtifactLive {
+  /**
+   * The calls as JSON text, because names in it can hold characters that a field cannot.
+   * `NO_ARTIFACT_CALLS` when only an artifact inside the page makes any.
+   */
+  calls: string;
+  /** The addresses in its files. Its page may ask to open these and no others. */
+  links: string[];
+}
+
+/** An artifact that the page of a version shows inside itself. */
+export interface ArtifactEmbed {
+  /** What the page calls it. */
+  name: string;
+  artifactId: string;
+  /** Absent for the live version, whichever that is. */
+  version?: number;
+  /** It may make its calls there. */
+  live?: boolean;
+}
+
 export interface IArtifactVersion {
   artifactId: string;
   /** Unique per artifact and increasing, with gaps where a writer lost a race. */
@@ -70,8 +111,13 @@ export interface IArtifactVersion {
   files: IArtifactFile[];
   /** Path of the file to open first. */
   entry: string;
+  /** Without built files, unlike `totalSize`. */
   fileCount: number;
   totalSize: number;
+  /** What built the files marked `built`. */
+  toolchain?: string;
+  live?: ArtifactLive;
+  embeds?: ArtifactEmbed[];
   /** Labelled versions are never pruned. */
   label?: string;
   /** When a public link was made for this version. It is not pruned while the link names it. */
@@ -184,6 +230,47 @@ export interface IArtifactReport extends ArtifactReport {
   updatedAt: Date;
 }
 
+/** One call that a person was asked about. */
+export interface ArtifactAnsweredCall {
+  /** Digest of the call as the version declares it, which says nothing about their servers. */
+  call: string;
+  /** Digest of everything they were shown about it. If any of it changes, they are asked again. */
+  seen: string;
+  isAllowed: boolean;
+}
+
+/** What a person has answered for all calls of a page together. */
+export interface ArtifactConsentAnswer {
+  /** Digest of who publishes the page and of all calls it declares. */
+  page: string;
+  calls: ArtifactAnsweredCall[];
+  /** When they are asked again. Answering for another page does not change it. */
+  expiresAt: Date;
+}
+
+/** What one person allows the pages of an artifact to do for them. */
+export interface ArtifactConsent {
+  /** The latest first. */
+  answers: ArtifactConsentAnswer[];
+  /** Another one each time it is saved. */
+  revision: string;
+}
+
+export interface IArtifactConsent extends ArtifactConsent {
+  /** The end of the answer that lasts longest. */
+  expiresAt: Date;
+  artifactId: string;
+  user: Types.ObjectId;
+  tenantId?: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface ArtifactConsentKey {
+  artifactId: string;
+  user: string;
+}
+
 /**
  * The public address of an artifact. Whoever has it may look, without an account. There is one for
  * each artifact at most, so that its owner sees at a glance whether the artifact is public.
@@ -245,7 +332,7 @@ export type LeanArtifactReport = IArtifactReport & { _id: Types.ObjectId };
 export type LeanArtifact = IArtifact & { _id: Types.ObjectId };
 export type LeanArtifactVersion = IArtifactVersion & { _id: Types.ObjectId };
 export type LeanArtifactBlob = IArtifactBlob & { _id: Types.ObjectId };
-export type ArtifactVersionSummary = Omit<LeanArtifactVersion, 'files'>;
+export type ArtifactVersionSummary = Omit<LeanArtifactVersion, 'files' | 'live' | 'embeds'>;
 
 export interface ArtifactSnapshot {
   artifact: LeanArtifact;
@@ -294,8 +381,26 @@ export type ArtifactInputCode =
 
 export type ArtifactInputFailure = { code: ArtifactInputCode; path?: string };
 
+/** One reason why the sources do not build. Its texts repeat them, so they are as untrusted. */
+export interface ArtifactBuildError {
+  code: string;
+  message: string;
+  path?: string;
+  line?: number;
+  column?: number;
+  /** The package that cannot be imported, and those that can. */
+  package?: string;
+  available?: string[];
+}
+
+export type ArtifactBuildFailure =
+  | { code: 'build_failed'; errors: ArtifactBuildError[] }
+  /** Nothing is known about the sources: there was nothing to build them with. */
+  | { code: 'build_unavailable' };
+
 export type ArtifactFailure =
   | ArtifactInputFailure
+  | ArtifactBuildFailure
   | { code: 'not_found' }
   | { code: 'version_not_found' }
   | { code: 'version_conflict'; current: ArtifactSnapshot }
@@ -310,13 +415,56 @@ export interface ArtifactFileInput {
   content: ArtifactContent;
 }
 
+/**
+ * A file whose content is stored elsewhere and loaded when its turn to be written comes, so that
+ * the files of a large artifact are never all in memory. Size and hash are trusted.
+ */
+export interface ArtifactFileSource {
+  path: string;
+  size: number;
+  sha256: string;
+  load: () => Promise<ArtifactContent>;
+}
+
+/** What a build returns. One of the files is `ARTIFACT_BUNDLE_ENTRY`. */
+export interface ArtifactBundle {
+  toolchain: string;
+  files: ArtifactFileInput[];
+}
+
+/** The complete sources of a version. Those it carries over are named by where they are stored. */
+export interface ArtifactSources {
+  entry: string;
+  files: (IArtifactFile | ArtifactFileInput | ArtifactFileSource)[];
+}
+
+/**
+ * Runs once the input is known to fit the limits and before anything is written. A version whose
+ * sources are unchanged keeps its built files, and then it does not run.
+ */
+export type BuildArtifact = (
+  sources: ArtifactSources,
+) => Promise<ArtifactResult<ArtifactBundle, ArtifactBuildFailure | { code: 'version_not_found' }>>;
+
 export interface CreateArtifactInput {
   author: string | Types.ObjectId;
   title: string;
   description?: string;
   kind: ArtifactKind;
-  files: ArtifactFileInput[];
+  files: (ArtifactFileInput | ArtifactFileSource)[];
   entry?: string;
+  copiedFrom?: ArtifactSource;
+  /** For a kind that is not shown as it is written. */
+  build?: BuildArtifact;
+  /** Built files that come along from another version, with what built them. */
+  bundle?: { toolchain: string; files: (ArtifactFileInput | ArtifactFileSource)[] };
+  live?: ArtifactLive;
+  embeds?: ArtifactEmbed[];
+  /**
+   * Looks at content that is still to be loaded. Runs once the input is known to fit the limits,
+   * before anything is written. What it throws ends the call.
+   */
+  screen?: () => Promise<void>;
   /**
    * Names one call, for callers that may repeat it. A repetition has the same input and returns
    * what the first one made, or finishes it. The key decides the artifact's id.
@@ -338,6 +486,18 @@ export interface PublishArtifactInput {
   entry?: string;
   label?: string;
   title?: string;
+  build?: BuildArtifact;
+  /**
+   * The calls of a live version. Null takes them away. Left out, they are those of the version
+   * that this one starts from.
+   */
+  calls?: string | null;
+  /** The artifacts the page shows. Null and left out mean the same as for `calls`. */
+  embeds?: ArtifactEmbed[] | null;
+  /** Finds `ArtifactLive.links`. Runs like `build`, and only for a live version. */
+  findLinks?: (
+    sources: ArtifactSources,
+  ) => Promise<ArtifactResult<string[], { code: 'version_not_found' }>>;
   /** See `CreateArtifactInput`. */
   callKey?: string;
   origin?: ArtifactOrigin;

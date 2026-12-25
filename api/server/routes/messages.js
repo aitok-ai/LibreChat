@@ -630,7 +630,13 @@ router.put(
         messageId,
       });
 
-      void exportBrowserFeedback(req, updatedMessage, getAppConfig, retentionDeadline);
+      void exportBrowserFeedback(
+        req,
+        updatedMessage,
+        getAppConfig,
+        retentionDeadline,
+        db.getMessage,
+      );
 
       res.json({
         messageId,

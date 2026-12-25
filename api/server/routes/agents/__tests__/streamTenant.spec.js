@@ -97,6 +97,7 @@ jest.mock('~/server/routes/agents/v1', () => {
 });
 jest.mock('~/server/routes/agents/openai', () => require('express').Router());
 jest.mock('~/server/routes/agents/responses', () => require('express').Router());
+jest.mock('~/server/routes/agents/a2a', () => require('express').Router());
 jest.mock('~/server/routes/agents/management', () => require('express').Router());
 
 const agentsRouter = require('../index');
@@ -233,6 +234,51 @@ describe('SSE stream tenant isolation', () => {
         expect.any(Function),
         expect.objectContaining({ expectedCreatedAt: 1000 }),
       );
+    });
+
+    it('writes SSE sync and final events without tool call provider items or signed reasoning', async () => {
+      const toolCall = { id: 'call_1', name: 'lookup', args: '{}' };
+      const content = [
+        {
+          type: 'think',
+          think: 'plan',
+          provider_replay: { anthropic: { blocks: [{ signature: 'SIG_1' }] } },
+        },
+        {
+          type: 'tool_call',
+          tool_call: { ...toolCall, providerItems: { origin: 'digest', items: [] } },
+        },
+      ];
+      mockGenerationJobManager.subscribe.mockImplementation((_streamId, writeEvent, onDone) => {
+        process.nextTick(() => {
+          writeEvent({ sync: true, resumeState: { aggregatedContent: content } });
+          onDone({ final: true, responseMessage: { content } });
+        });
+        return { unsubscribe: jest.fn() };
+      });
+      mockGenerationJobManager.getJob.mockResolvedValue({
+        metadata: { userId: 'user-123' },
+        status: 'running',
+        createdAt: 1000,
+      });
+
+      const res = await request(app).get('/agents/chat/stream/stream-123?generationCreatedAt=1000');
+
+      expect(res.status).toBe(200);
+      expect(res.text).not.toContain('SIG_1');
+      expect(res.text).not.toContain('providerItems');
+      const [sync, final] = res.text
+        .split('\n\n')
+        .filter((frame) => frame.includes('data: '))
+        .map((frame) => JSON.parse(frame.split('data: ')[1]));
+      expect(sync.resumeState.aggregatedContent).toEqual([
+        { type: 'think', think: 'plan' },
+        { type: 'tool_call', tool_call: toolCall },
+      ]);
+      expect(final.responseMessage.content).toEqual([
+        { type: 'think', think: 'plan' },
+        { type: 'tool_call', tool_call: toolCall },
+      ]);
     });
 
     it('pins an unfenced legacy subscription to the generation that passed authorization', async () => {
@@ -944,6 +990,46 @@ describe('SSE stream tenant isolation', () => {
       const res = await request(app).get('/agents/chat/status/conv-123');
       expect(res.status).toBe(200);
       expect(res.body.active).toBe(true);
+    });
+
+    it('leaves provider items and signed reasoning out of /chat/status', async () => {
+      mockUserId = 'user-123';
+      mockTenantId = 'tenant-a';
+      mockGenerationJobManager.getJob.mockResolvedValue({
+        metadata: { userId: 'user-123', tenantId: 'tenant-a' },
+        status: 'running',
+        createdAt: 1000,
+      });
+      const toolCall = { id: 'call_1', name: 'lookup', args: '{}' };
+      mockGenerationJobManager.getResumeState.mockResolvedValue({
+        runSteps: [],
+        aggregatedContent: [
+          {
+            type: 'think',
+            think: 'plan',
+            provider_replay: { anthropic: { blocks: [{ signature: 'SIG_1' }] } },
+          },
+          {
+            type: 'tool_call',
+            tool_call: {
+              ...toolCall,
+              providerItems: { origin: 'd', items: [{ encrypted_content: 'opaque' }] },
+            },
+          },
+        ],
+      });
+
+      const res = await request(app).get('/agents/chat/status/conv-123');
+
+      expect(res.status).toBe(200);
+      const expected = [
+        { type: 'think', think: 'plan' },
+        { type: 'tool_call', tool_call: toolCall },
+      ];
+      expect(res.body.aggregatedContent).toEqual(expected);
+      expect(res.body.resumeState.aggregatedContent).toEqual(expected);
+      expect(JSON.stringify(res.body)).not.toContain('SIG_1');
+      expect(JSON.stringify(res.body)).not.toContain('opaque');
     });
 
     it.each([true, false])(

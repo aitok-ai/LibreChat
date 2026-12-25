@@ -22,6 +22,7 @@ jest.mock('~/hooks', () => ({
 jest.mock('~/hooks/AuthContext', () => ({ useAuthContext: () => ({ user: { id: 'u1' } }) }));
 
 const mockHttp = {
+  updateLangfuseConnection: jest.fn(),
   getStartupConfig: jest.fn(),
   getPullRequestConnection: jest.fn(),
   getAgentEventSetupAccess: jest.fn(),
@@ -31,11 +32,22 @@ const mockHttp = {
   getDiscordApplications: jest.fn(),
   getAgentEventSources: jest.fn(),
   getDiscordGuilds: jest.fn(),
+  getDiscordCommands: jest.fn(),
+  getChannelLinksSummary: jest.fn(),
 };
 jest.mock('librechat-data-provider', () => ({
   ...jest.requireActual('librechat-data-provider'),
   dataService: {
     ...jest.requireActual('librechat-data-provider').dataService,
+    getIntegrations: async () => ({ providers: [], accounts: [] }),
+    getLangfuseConnection: async () => ({
+      configured: false,
+      destinations: [{ key: 'eu', baseUrl: 'https://cloud.langfuse.com' }],
+    }),
+    updateLangfuseConnection: (data: object) => mockHttp.updateLangfuseConnection(data),
+    getChannelLinksSummary: () => mockHttp.getChannelLinksSummary(),
+    getChannelProviderLinks: async () => ({ items: [] }),
+    getDiscordCommands: () => mockHttp.getDiscordCommands(),
     getStartupConfig: (...args: unknown[]) => mockHttp.getStartupConfig(...args),
     getPullRequestConnection: () => mockHttp.getPullRequestConnection(),
     getAgentEventSetupAccess: () => mockHttp.getAgentEventSetupAccess(),
@@ -80,6 +92,8 @@ beforeEach(() => {
   mockHttp.getAgentEventDeadLetters.mockImplementation(() => answer(mockState.letters));
   mockHttp.getSlackWorkspaces.mockImplementation(() => answer(mockState.slack));
   mockHttp.getDiscordGuilds.mockResolvedValue({ guilds: [] });
+  mockHttp.getDiscordCommands.mockResolvedValue({ state: 'registered' });
+  mockHttp.getChannelLinksSummary.mockResolvedValue({ providers: [] });
   mockHttp.getAgentEventSources.mockResolvedValue({
     configured: true,
     sources: [
@@ -198,6 +212,103 @@ describe('Integrations', () => {
       expect(before(text(key), available)).toBe(true);
     }
     expect(before(available, await screen.findByText('com_ui_discord_name'))).toBe(true);
+  });
+
+  it.each([
+    { provider: 'slack', works: true },
+    { provider: 'slack', works: false },
+    { provider: 'discord', works: true },
+    { provider: 'discord', works: false },
+  ])(
+    'explains $provider linking once in the linked accounts, only if it works: $works',
+    async ({ provider, works }) => {
+      const slack = provider === 'slack';
+      Object.assign(mockState, {
+        slack: {
+          configured: true,
+          canManage: true,
+          workspaces: [
+            {
+              workspaceId: 'w1',
+              appId: 'A1',
+              teamId: 'T1',
+              teamName: 'Engineering',
+              scopes: [],
+              status: works ? 'active' : 'disconnected',
+            },
+          ],
+        },
+      });
+      mockHttp.getChannelLinksSummary.mockResolvedValue({
+        providers: [{ provider, activeCount: 1, attentionCount: 0, status: 'active' }],
+      });
+      mockHttp.getDiscordApplications.mockResolvedValue({
+        applications: [{ applicationId: '1', name: 'Support', revision: 'r1' }],
+        setup: { oauthCallbackUrl: 'https://chat.test/callback' },
+      });
+      mockHttp.getDiscordGuilds.mockResolvedValue({
+        guilds: works
+          ? [
+              {
+                installationId: 'i1',
+                applicationId: '1',
+                guildId: 'g1',
+                name: 'Team',
+                state: 'active',
+              },
+            ]
+          : [],
+      });
+      renderList();
+      const hint = `com_ui_channel_link_hint_${provider}`;
+      fireEvent.click(await screen.findByRole('button', { name: /com_ui_channel_links_manage/ }));
+      const row = await screen.findByRole('button', {
+        name: slack ? /^com_ui_(manage|slack_setup)$/ : 'com_ui_discord_manage_apps',
+      });
+      await waitFor(() => expect(row).toBeEnabled());
+      if (works) expect(await screen.findByText(hint)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'com_ui_channel_link_accept' })).toBeNull();
+
+      fireEvent.click(row);
+      /* The nested dialog has read its list once it offers the row's Manage button. */
+      await screen.findByRole('button', {
+        name: slack ? /com_ui_slack_manage_named/ : /com_ui_discord_manage_named/,
+      });
+      if (!slack) await waitFor(() => expect(mockHttp.getDiscordCommands).toHaveBeenCalled());
+      expect(screen.queryAllByText(hint)).toHaveLength(works ? 1 : 0);
+    },
+  );
+
+  it('saves a connection from the Langfuse dialog', async () => {
+    Object.assign(mockState, { startup: { langfuseConnectionAccess: true } });
+    mockHttp.updateLangfuseConnection.mockResolvedValue({
+      configured: true,
+      enabled: true,
+      destination: 'eu',
+      publicKey: 'example',
+    });
+    renderList();
+    fireEvent.click(await screen.findByTestId('integration-langfuse'));
+    expect(
+      await screen.findByRole('dialog', { name: 'com_ui_settings_section_langfuse' }),
+    ).toBeVisible();
+    fireEvent.click(await screen.findByTestId('langfuse-destination'));
+    fireEvent.click(await screen.findByRole('option', { name: /eu - https/ }));
+    fireEvent.change(screen.getByLabelText('com_ui_langfuse_public_key'), {
+      target: { value: 'example' },
+    });
+    fireEvent.change(screen.getByLabelText(/com_ui_langfuse_secret_key/), {
+      target: { value: 'test-secret' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_save' }));
+    await waitFor(() =>
+      expect(mockHttp.updateLangfuseConnection).toHaveBeenCalledWith({
+        enabled: true,
+        destination: 'eu',
+        publicKey: 'example',
+        secretKey: 'test-secret',
+      }),
+    );
   });
 
   it('keeps webhook sources manageable from the list', async () => {

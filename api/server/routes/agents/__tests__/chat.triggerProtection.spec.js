@@ -42,6 +42,7 @@ jest.mock('~/server/middleware', () => ({
   messageIpLimiter: mockPass,
   messageUserLimiter: mockPass,
   validateConvoAccess: mockPass,
+  validateChatConvoAccess: mockPass,
   canAccessAgentFromBody: () => mockPass,
   buildEndpointOption: jest.fn((...args) => mockPass(...args)),
 }));
@@ -59,7 +60,7 @@ jest.mock('~/server/services/OpenIDSessionRefresh', () => ({
 jest.mock('~/server/controllers/agents/request', () => jest.fn());
 jest.mock('~/server/controllers/agents/resume', () => jest.fn());
 jest.mock('~/server/services/Agents/balance', () => ({
-  admitResume: () => (_req, _res, next) => next(),
+  admitResume: ({ resume }) => resume,
 }));
 jest.mock('~/server/controllers/agents/steer', () =>
   Object.assign(mockPass, {
@@ -82,9 +83,11 @@ jest.mock('~/server/services/Responses', () => ({
 }));
 jest.mock('../openai', () => require('express').Router());
 jest.mock('../responses', () => require('express').Router());
+jest.mock('../a2a', () => require('express').Router());
 jest.mock('../management', () => require('express').Router());
 jest.mock('../conversations', () => require('express').Router());
 jest.mock('../skills', () => require('express').Router());
+jest.mock('../files', () => require('express').Router());
 jest.mock('../v1', () => ({ v1: require('express').Router() }));
 
 const jwtLogin = require('~/strategies/jwtStrategy');

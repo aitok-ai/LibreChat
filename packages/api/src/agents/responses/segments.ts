@@ -1,7 +1,13 @@
-import type { Response, Usage, UsageTotals, OutputItem } from './types';
+import { Constants } from 'librechat-data-provider';
+import type { IncompleteDetails, OutputItem, Response, Usage, UsageTotals } from './types';
+import type { EarlyEnding } from '../remote/ending';
 import type { ResponseAggregator } from './service';
-import { responsePrivateReasoning, responseToolRound } from './types';
-import { composeResponseReasoning } from './projectionState';
+import {
+  composeResponseSummary,
+  composeResponseReasoning,
+  composeResponseSubagents,
+} from './projectionState';
+import { responseContextMeta, responsePrivateReasoning, responseToolRound } from './types';
 import { combineResponseAccounting } from './accounting';
 import { joinAnswer } from '~/agents/remote/preview';
 
@@ -63,6 +69,35 @@ export function stoppedResponse(
     error: null,
     [responsePrivateReasoning]: undefined,
   };
+}
+
+const INCOMPLETE_REASONS: Record<EarlyEnding, IncompleteDetails['reason']> = {
+  length: 'max_output_tokens',
+  step_limit: 'max_tool_calls',
+  content_filter: 'content_filter',
+};
+
+/** The response of a run that ended early: what it wrote, with the item it was cut in marked. */
+export function incompleteResponse(response: Response, ending: EarlyEnding): Response {
+  return {
+    ...response,
+    output: stoppedOutput(response.output),
+    status: 'incomplete',
+    completed_at: null,
+    incomplete_details: { reason: INCOMPLETE_REASONS[ending] },
+  };
+}
+
+/** The finish reason of the message that stores a response, in the words of web chat. */
+export function storedFinishReason({
+  status,
+  incomplete_details: details,
+}: Pick<Response, 'status' | 'incomplete_details'>): string {
+  if (status === 'completed') return 'stop';
+  if (status !== 'incomplete') return status;
+  if (details?.reason === 'max_tool_calls') return String(Constants.TOOL_CALL_LIMIT_FINISH_REASON);
+  if (details?.reason === 'content_filter') return String(Constants.CONTENT_FILTER_FINISH_REASON);
+  return 'length';
 }
 
 /** The output a run had saved when it paused, for a run that is stopped instead of resumed. */
@@ -199,5 +234,10 @@ export function combineResponseSegments(
     accounting: combineResponseAccounting(previous.accounting, current.accounting),
   };
   composeResponseReasoning(previous, current, result);
+  composeResponseSummary(previous, current, result);
+  composeResponseSubagents(previous, current, result);
+  /** The later part started from the state of the one before it. */
+  const contextMeta = current[responseContextMeta] ?? previous[responseContextMeta];
+  if (contextMeta) result[responseContextMeta] = contextMeta;
   return result;
 }

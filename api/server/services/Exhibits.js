@@ -2,19 +2,40 @@ const {
   createArtifactMount,
   createArtifactStore,
   createArtifactAccess,
+  createArtifactFilter,
   createArtifactService,
+  createArtifactBuilder,
   createArtifactSweeper,
   createArtifactHandlers,
+  createLiveHandlers,
+  createLiveServers,
+  createLiveService,
+  createCallCounter,
+  approveTool,
+  limiterCache,
   createPublicAccess,
   createPublicLinks,
   createLinkHandlers,
+  createSlotLinks,
+  createSlotHandlers,
+  createServedVersions,
+  createChatArtifacts,
+  createSharedLinkRules,
+  createChatArtifactHandlers,
   createPublicLinkAuditor,
   createViewLinks,
   createDraftChecker,
   draftWorkerPath,
   getLocalStorageRegion,
+  createAxiosInstance,
+  getCodeApiAuthHeaders,
+  getCodeUploadBaseUrl,
+  isShutdownInProgress,
 } = require('@librechat/api');
+const { getCodeBaseURL } = require('@librechat/agents');
+const mongoose = require('mongoose');
 const { logger, runAsSystem } = require('@librechat/data-schemas');
+const mcpSession = require('~/server/services/MCPSession');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
 const { grantPermission } = require('~/server/services/PermissionService');
 const { hasCapability } = require('~/server/middleware/roles/capabilities');
@@ -32,6 +53,7 @@ const startArtifactSweep = createArtifactSweeper({
   runAsSystem,
   getRegion: getLocalStorageRegion,
   loadConfig: () => getAppConfig({ baseOnly: true }),
+  isShuttingDown: isShutdownInProgress,
 });
 
 const check = createArtifactAccess({ db, hasCapability });
@@ -43,6 +65,12 @@ const artifactService = createArtifactService({
   logger,
   grantPermission,
   check,
+  builder: createArtifactBuilder({
+    logger,
+    request: createAxiosInstance(),
+    getBaseUrl: () => getCodeUploadBaseUrl(getCodeBaseURL(), process.env),
+    getAuthHeaders: (user) => getCodeApiAuthHeaders({ user }),
+  }),
 });
 
 const views = createViewLinks(process.env);
@@ -53,12 +81,28 @@ const artifactHandlers = createArtifactHandlers({
   links: views,
 });
 
+const liveService = createLiveService({
+  db,
+  check,
+  logger,
+  approveTool,
+  openServers: createLiveServers({ ...mcpSession, db }),
+  countCall: createCallCounter({ limiterCache }),
+});
+
 /** What the artifact tools of agents are built from. Starts no process before the first check. */
 const artifactTools = {
   logger,
+  live: { ...mcpSession, review: liveService.review },
+  appUrl: process.env.DOMAIN_CLIENT,
   service: artifactService,
-  checker: createDraftChecker(draftWorkerPath(), { logger }),
+  checker: createDraftChecker(draftWorkerPath(), {
+    logger,
+    isShuttingDown: isShutdownInProgress,
+  }),
 };
+
+const closeArtifactChecker = () => artifactTools.checker.close();
 
 const openPublicLink = createPublicAccess({
   db,
@@ -76,22 +120,61 @@ const linkHandlers = createLinkHandlers({
   links: createPublicLinks({ db, check, logger, env: process.env }),
 });
 
-const mountArtifactOrigin = createArtifactMount({
+const liveHandlers = createLiveHandlers({
+  ...mcpSession,
+  logger,
+  service: liveService,
+  usageKey: process.env.CREDS_KEY,
+  recordItemUsage: db.recordItemUsage,
+  recordAuditEntry: db.recordAuditEntry,
+});
+
+const chatArtifacts = createChatArtifacts({
   db,
   check,
-  store,
-  logger,
+  filter: createArtifactFilter({ db }),
+  isBanned,
+  getAppConfig,
+  env: process.env,
+  rules: createSharedLinkRules({ mongoose }),
+});
+
+const chatArtifactHandlers = createChatArtifactHandlers({ views, logger, chats: chatArtifacts });
+
+const versionDeps = {
+  db,
+  check,
   isBanned,
   getAppConfig,
   openPublicLink,
+  openChatArtifact: chatArtifacts.open,
+};
+
+const slotHandlers = createSlotHandlers({
+  logger,
+  live: liveService,
+  openSession: liveHandlers.openSession,
+  slots: createSlotLinks(process.env),
+  versions: createServedVersions(versionDeps),
+});
+
+const mountArtifactOrigin = createArtifactMount({
+  ...versionDeps,
+  store,
+  logger,
   env: process.env,
   loadConfig: () => getAppConfig({ baseOnly: true }),
 });
 
 module.exports = {
   startArtifactSweep,
+  closeArtifactChecker,
   artifactHandlers,
   linkHandlers,
+  liveHandlers,
+  slotHandlers,
+  chatArtifacts,
+  chatArtifactHandlers,
   artifactTools,
   mountArtifactOrigin,
 };

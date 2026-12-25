@@ -8,6 +8,7 @@ import {
 import type { AppConfig, ListTrashedFilesOptions } from '@librechat/data-schemas';
 import type { FileListSortOrder, TrashPage } from 'librechat-data-provider';
 import type { NextFunction, Request, Response } from 'express';
+import type { FileSweepHandle } from './sweep';
 import {
   createExpiredFileSweepRequest,
   resolveExpiredFileSweepConfig,
@@ -75,6 +76,21 @@ interface TrashDependencies extends PurgeDependencies {
   restoreFile: (target: Target, now: Date) => Promise<boolean>;
 }
 
+/** Moves each file to Trash under the configured retention and write concurrency. */
+export function trashFiles(
+  trashFile: TrashDependencies['trashFile'],
+  scope: Scope,
+  fileIds: string[],
+  config?: AppConfig,
+  now: Date = new Date(),
+): Promise<PromiseSettledResult<boolean>[]> {
+  const deadline = new Date(now.getTime() + (config?.fileTrashRetentionDays ?? 30) * 86_400_000);
+  const limit = createConcurrencyLimiter(config?.fileTrashWriteConcurrency ?? 4);
+  return Promise.allSettled(
+    fileIds.map((fileId) => limit(() => trashFile({ ...scope, fileId }, now, deadline))),
+  );
+}
+
 type Handler = (req: TrashRequest, res: Response) => Promise<void>;
 export function createTrashHandlers(
   deps: TrashDependencies,
@@ -99,24 +115,16 @@ export function createTrashHandlers(
         return void res.status(413).json({ maxFiles });
       }
       const now = new Date();
-      const deadline = new Date(
-        now.getTime() + (req.config?.fileTrashRetentionDays ?? 30) * 86_400_000,
-      );
       const changed: string[] = [];
       const failed: string[] = [];
       try {
         const ids = [...new Set<string>(input)];
         const limit = createConcurrencyLimiter(req.config?.fileTrashWriteConcurrency ?? 4);
-        const results = await Promise.allSettled(
-          ids.map((fileId) =>
-            limit(() => {
-              const target = { ...scope, fileId };
-              return restore
-                ? deps.restoreFile(target, now)
-                : deps.trashFile(target, now, deadline);
-            }),
-          ),
-        );
+        const results = restore
+          ? await Promise.allSettled(
+              ids.map((fileId) => limit(() => deps.restoreFile({ ...scope, fileId }, now))),
+            )
+          : await trashFiles(deps.trashFile, scope, ids, req.config, now);
         for (const [index, result] of results.entries()) {
           if (result.status === 'rejected') {
             if (single) throw result.reason;
@@ -244,55 +252,83 @@ export function createTrashHandlers(
 export function startFileSweeps(
   options: Parameters<typeof startExpiredFileSweep>[0] = {},
   deps: Parameters<typeof startExpiredFileSweep>[1] & PurgeDependencies,
-): NodeJS.Timeout | null {
-  startTrashPurge(options, deps);
-  return startExpiredFileSweep(options, deps);
+): FileSweepHandle {
+  const trash = startTrashPurge(options, deps);
+  const expired = startExpiredFileSweep(options, deps);
+  let stopPromise: Promise<void> | undefined;
+  return {
+    stop: () => {
+      if (stopPromise == null) {
+        stopPromise = Promise.all([trash.stop(), expired.stop()]).then(() => undefined);
+      }
+      return stopPromise;
+    },
+  };
 }
 
 export function startTrashPurge(
   options: { appConfig?: AppConfig; loadAppConfig?: () => Promise<AppConfig | undefined> },
   deps: PurgeDependencies & {
     runAsSystem: (work: () => Promise<void>) => Promise<void>;
+    isShuttingDown?: () => boolean;
   },
-): NodeJS.Timeout {
-  let running = false;
-  async function run() {
-    if (running) return;
-    running = true;
-    try {
-      await deps.runAsSystem(async () => {
-        const now = new Date();
-        for (;;) {
-          const file = await deps.claimTrashedFile(
-            now,
-            undefined,
-            options.appConfig?.fileTrashPurgeLeaseHours,
-          );
-          if (!file) return;
-          try {
-            const removed = await tenantStorage.run(
-              { userId: file.user, tenantId: file.tenantId },
-              () => removeClaimedFile(deps, file, options.appConfig, options.loadAppConfig),
-            );
-            if (!removed) {
-              logger.warn('[files/trash] Provider cleanup incomplete; retry on next purge');
-            }
-          } catch {
-            logger.error('[files/trash] Provider cleanup failed; retry on next purge');
-          }
-        }
-      });
-    } catch {
-      logger.error('[files/trash] Scheduled purge failed');
-    } finally {
-      running = false;
-    }
+): FileSweepHandle {
+  const isShuttingDown = deps.isShuttingDown ?? (() => false);
+  if (isShuttingDown()) {
+    return { stop: async () => {} };
   }
-  void run();
+  let stopped = false;
+  let active: Promise<void> | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  function run() {
+    if (stopped || isShuttingDown() || active != null) return;
+    const pass = (async () => {
+      try {
+        await deps.runAsSystem(async () => {
+          const now = new Date();
+          for (;;) {
+            if (stopped || isShuttingDown()) return;
+            const file = await deps.claimTrashedFile(
+              now,
+              undefined,
+              options.appConfig?.fileTrashPurgeLeaseHours,
+            );
+            if (!file) return;
+            try {
+              const removed = await tenantStorage.run(
+                { userId: file.user, tenantId: file.tenantId },
+                () => removeClaimedFile(deps, file, options.appConfig, options.loadAppConfig),
+              );
+              if (!removed) {
+                logger.warn('[files/trash] Provider cleanup incomplete; retry on next purge');
+              }
+            } catch {
+              logger.error('[files/trash] Provider cleanup failed; retry on next purge');
+            }
+          }
+        });
+      } catch {
+        logger.error('[files/trash] Scheduled purge failed');
+      } finally {
+        active = undefined;
+      }
+    })();
+    active = pass;
+  }
+  run();
   const hours = options.appConfig?.fileTrashPurgeIntervalHours ?? 24;
-  const timer = setInterval(run, hours * 60 * 60 * 1000);
+  timer = setInterval(run, hours * 60 * 60 * 1000);
   timer.unref();
-  return timer;
+  return {
+    stop: async () => {
+      stopped = true;
+      if (timer != null) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+      await active;
+    },
+  };
 }
 
 /** Legacy code downloads can be served without a File record. Check the actual storage

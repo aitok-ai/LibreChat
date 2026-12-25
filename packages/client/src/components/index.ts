@@ -19,6 +19,10 @@ export * from './Input';
 export * from './InputNumber';
 export * from './SecretInput';
 export * from './FilterInput';
+export { default as LiveStatus } from './LiveStatus';
+export type { LiveStatusProps } from './LiveStatus';
+export { default as ResultsStatus } from './ResultsStatus';
+export type { ResultsStatusProps } from './ResultsStatus';
 export * from './FieldMessage';
 export * from './Label';
 export * from './MorphIcon';
@@ -101,4 +105,3 @@ export type {
 export { floatingLabel } from './floating';
 
 export { IconMotion } from './IconMotion';
-export { ActionIcon } from './IconMotion/ActionIcon';

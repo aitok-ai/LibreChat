@@ -1,12 +1,12 @@
 import '~/polyfills/regeneratorRuntime';
 import { useCallback, useEffect, useState } from 'react';
 import { createStore, Provider } from 'jotai';
-import { Toast, ToastProvider, ToastViewport } from '@librechat/client';
+import { RecoilRoot } from 'recoil';
+import { Toaster, ToastProvider } from '@librechat/client';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ArtifactAddress } from '~/components/Exhibit/Viewer';
 import type { Source } from './states.mts';
-import { ToastSwipeProvider } from '~/Providers/Direction';
 import {
   draftAtom,
   draftArgsAtom,
@@ -126,11 +126,20 @@ function App({ cases }: { cases: Case[] }) {
   const [name, setName] = useState(query.get('state'));
   const [isDark, setDark] = useState(query.get('theme') === 'dark');
   document.documentElement.classList.toggle('dark', isDark);
-  const close = () => setName(null);
+  const [last, setLast] = useState<string | null>(null);
+  const close = () => {
+    setLast(name);
+    setName(null);
+  };
   const item = cases.find(({ id }) => id === (states[name ?? '']?.id ?? name));
   return (
     <div className="bg-surface-canvas text-text-primary flex h-dvh">
       <nav className="flex w-64 shrink-0 flex-col items-start gap-1 overflow-y-auto p-4 text-sm">
+        {name === null && last && (
+          <button type="button" onClick={() => setName(last)}>
+            Back
+          </button>
+        )}
         {Object.entries({ ...written, ...states, ...opened }).map(([key, { label }]) => (
           <button
             key={key}
@@ -165,16 +174,15 @@ if (root) {
   await initializeI18n();
   const cases: Case[] = await (await fetch('/cases')).json();
   createRoot(root).render(
-    <QueryClientProvider client={new QueryClient()}>
-      <Provider store={store}>
-        <ToastSwipeProvider>
+    <RecoilRoot>
+      <QueryClientProvider client={new QueryClient()}>
+        <Provider store={store}>
           <ToastProvider>
             <App cases={cases} />
-            <Toast />
-            <ToastViewport />
+            <Toaster />
           </ToastProvider>
-        </ToastSwipeProvider>
-      </Provider>
-    </QueryClientProvider>,
+        </Provider>
+      </QueryClientProvider>
+    </RecoilRoot>,
   );
 }

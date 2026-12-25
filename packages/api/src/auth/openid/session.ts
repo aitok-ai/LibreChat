@@ -32,6 +32,7 @@ import {
   reloadOpenIDSessionIfPersisted,
   toOpenIDLogArgument,
 } from './errors';
+import { readUpstreamTokens } from './upstream';
 
 const PUBLICATION_WAIT_TIMEOUT_MS = 10_000;
 const PUBLICATION_WAIT_INTERVAL_MS = 250;
@@ -756,16 +757,16 @@ export function createOpenIDSessionRefreshService(
       getPredecessorRefreshTokenMarker(resolvedTokens) ?? predecessorOverride;
     const refreshTokenAdvanced = Boolean(
       predecessorRefreshToken &&
-      existing.refreshToken &&
-      existing.refreshToken !== predecessorRefreshToken &&
-      existing.refreshToken !== resolvedTokens.refresh_token,
+        existing.refreshToken &&
+        existing.refreshToken !== predecessorRefreshToken &&
+        existing.refreshToken !== resolvedTokens.refresh_token,
     );
     const predecessorAccessToken = resolvedTokens.__predecessorAccessToken;
     const accessTokenAdvanced = Boolean(
       predecessorAccessToken &&
-      existing.accessToken &&
-      existing.accessToken !== predecessorAccessToken &&
-      existing.accessToken !== resolvedTokens.access_token,
+        existing.accessToken &&
+        existing.accessToken !== predecessorAccessToken &&
+        existing.accessToken !== resolvedTokens.access_token,
     );
     return refreshTokenAdvanced || accessTokenAdvanced;
   }
@@ -1344,8 +1345,8 @@ export function createOpenIDSessionRefreshService(
         const current = req.session.openidTokens;
         shouldClearExpressSession = Boolean(
           current &&
-          current.accessToken === resolvedTokens?.access_token &&
-          current.refreshToken === successorRefreshToken,
+            current.accessToken === resolvedTokens?.access_token &&
+            current.refreshToken === successorRefreshToken,
         );
       } catch {
         shouldClearExpressSession = true;
@@ -1784,15 +1785,15 @@ export function createOpenIDSessionRefreshService(
     const existing = req.session.openidTokens ?? {};
     const generationDiffers = Boolean(
       publicationGeneration &&
-      existing.publicationFlightKey &&
-      (existing.publicationFlightKey !== publicationGeneration.key ||
-        existing.publicationFlightOwnerId !== publicationGeneration.ownerId),
+        existing.publicationFlightKey &&
+        (existing.publicationFlightKey !== publicationGeneration.key ||
+          existing.publicationFlightOwnerId !== publicationGeneration.ownerId),
     );
     const existingGenerationIsNewer = Boolean(
       generationDiffers &&
-      existing.publicationFlightCreatedAt != null &&
-      (publicationGeneration?.createdAt == null ||
-        existing.publicationFlightCreatedAt >= publicationGeneration.createdAt),
+        existing.publicationFlightCreatedAt != null &&
+        (publicationGeneration?.createdAt == null ||
+          existing.publicationFlightCreatedAt >= publicationGeneration.createdAt),
     );
     if (existingGenerationIsNewer) {
       logger.info(
@@ -2025,8 +2026,8 @@ export function createOpenIDSessionRefreshService(
         const currentSessionTokens = req.session?.openidTokens;
         const alreadyCurrent = Boolean(
           currentSessionTokens?.accessToken === resolvedTokens?.access_token &&
-          currentSessionTokens?.refreshToken ===
-            (resolvedTokens?.refresh_token ?? predecessorRefreshToken),
+            currentSessionTokens?.refreshToken ===
+              (resolvedTokens?.refresh_token ?? predecessorRefreshToken),
         );
         if (alreadyCurrent) {
           if (resolvedTokens?.__flightOwnerId) {
@@ -2109,6 +2110,7 @@ export function createOpenIDSessionRefreshService(
    * would let an expired access token reach the IdP under a still-fresh id_token.
    *
    * Closure contract (matches `UpstreamTokenProvider` in obo.ts):
+   *   - a source bound to the request for this user (`bindUpstreamTokens`) answers first.
    *   - resolves to non-null OIDCTokens when fresh tokens are available.
    *   - resolves to null when refresh is not applicable or the request itself carries the
    *     verified upstream bearer (the remote-agent flow).
@@ -2145,6 +2147,11 @@ export function createOpenIDSessionRefreshService(
     }
     return async function upstreamTokenProvider(options = {}) {
       options.signal?.throwIfAborted();
+      /** A run for an absent user brings its own source; there is no session to read. */
+      const bound = readUpstreamTokens(req, user);
+      if (bound) {
+        return bound(options);
+      }
       if (!isOIDCRefreshApplicable(user)) {
         return null;
       }

@@ -37,7 +37,7 @@ import type { TranslationKeys } from '~/hooks/useLocalize';
 import { useLocalize, useAuthContext, useRoleSelector } from '~/hooks';
 import Collapse from './Collapse';
 
-type FormValues = Record<Permissions, boolean>;
+type FormValues = Partial<Record<Permissions, boolean>>;
 
 export interface PermissionConfig {
   permission: Permissions;
@@ -55,7 +55,7 @@ export interface AdminSettingsDialogProps {
   menuId: string;
   /** Mutation function and loading state from the permission update hook */
   mutation: {
-    mutate: (data: { roleName: string; updates: Record<Permissions, boolean> }) => void;
+    mutate: (data: { roleName: string; updates: FormValues }) => void;
     isLoading: boolean;
     /** When it flips true the dialog closes itself */
     isSuccess?: boolean;
@@ -73,6 +73,22 @@ export interface AdminSettingsDialogProps {
   dialogContentClassName?: string;
 }
 
+/** Only the flags that differ from what the role has, so a save leaves the others as stored. */
+const getChanges = (values: FormValues, saved: FormValues): FormValues => {
+  const changes: FormValues = {};
+  for (const permission of Object.keys(saved) as Permissions[]) {
+    const value = values[permission] ?? false;
+    if (value !== saved[permission]) {
+      changes[permission] = value;
+    }
+  }
+  /** The server applies a SHARE sent alone to SHARE_GROUPS as well, so send the shown value too. */
+  if (changes[Permissions.SHARE] !== undefined) {
+    changes[Permissions.SHARE_GROUPS] = values[Permissions.SHARE_GROUPS] ?? false;
+  }
+  return changes;
+};
+
 type LabelControllerProps = {
   id: string;
   label: string;
@@ -89,7 +105,9 @@ const PermissionRow = ({
   label: string;
   children: React.ReactNode;
 }) => (
-  <div className="flex min-h-12 items-center justify-between gap-4 px-2">
+  /* `relative` keeps the switch's absolutely positioned form input in the row. Without it the
+   * input escapes the scrolling body and lets the dialog itself scroll its title away. */
+  <div className="relative flex min-h-12 items-center justify-between gap-4 px-2">
     <Label htmlFor={id} variant="row" className="cursor-pointer break-normal select-none">
       {label}
     </Label>
@@ -225,17 +243,21 @@ const AdminSettingsDialog: React.FC<AdminSettingsDialogProps> = ({
   /** A role stored before SHARE_GROUPS existed inherits it from SHARE, so read scopes through
    *  the shared helper rather than the raw flags. */
   const defaultValues = useMemo(() => {
+    const values: FormValues = {};
+    for (const { permission } of permissions) {
+      values[permission] = roleValues[permission] === true;
+    }
     if (!hasSharing) {
-      return roleValues;
+      return values;
     }
     const scopes = getShareScopes(roleValues);
     return {
-      ...roleValues,
+      ...values,
       [Permissions.SHARE]: scopes[ShareScope.PEOPLE],
       [Permissions.SHARE_GROUPS]: scopes[ShareScope.GROUPS],
       [Permissions.SHARE_PUBLIC]: scopes[ShareScope.EVERYONE],
     };
-  }, [hasSharing, roleValues]);
+  }, [hasSharing, permissions, roleValues]);
 
   const {
     reset,
@@ -255,7 +277,7 @@ const AdminSettingsDialog: React.FC<AdminSettingsDialogProps> = ({
   const isRevokingAdminUse =
     hasUsePermission &&
     selectedRole === SystemRoles.ADMIN &&
-    defaultValues?.[Permissions.USE] === true &&
+    defaultValues[Permissions.USE] === true &&
     useValue === false;
 
   useEffect(() => {
@@ -287,12 +309,13 @@ const AdminSettingsDialog: React.FC<AdminSettingsDialogProps> = ({
   const sectionName = localize(sectionKey);
 
   const onSubmit = (data: FormValues) => {
+    const updates = getChanges(data, defaultValues);
     if (isRevokingAdminUse) {
       setLockoutConfirmText('');
-      setPendingLockout(data);
+      setPendingLockout(updates);
       return;
     }
-    mutate({ roleName: selectedRole, updates: data });
+    mutate({ roleName: selectedRole, updates });
   };
 
   const handleLockoutOpenChange = (open: boolean) => {
@@ -343,12 +366,15 @@ const AdminSettingsDialog: React.FC<AdminSettingsDialogProps> = ({
       <OGDialog open={isDialogOpen} onOpenChange={handleDialogOpenChange}>
         <OGDialogTrigger asChild>{trigger ?? defaultTrigger}</OGDialogTrigger>
         <OGDialogContent
+          /* React bubbles submit through portals, so without this a save here also
+             submits a form around the trigger (the Agent Builder's). */
+          onSubmit={(event) => event.stopPropagation()}
           className={
             dialogContentClassName ??
-            'flex max-h-[90dvh] w-11/12 max-w-[30rem] flex-col gap-0 overflow-hidden p-0'
+            'flex max-h-[90dvh] w-11/12 max-w-[30rem] flex-col gap-0 overflow-hidden'
           }
         >
-          <OGDialogHeader className="shrink-0 px-6 pe-14 pt-6 pb-2 text-start">
+          <OGDialogHeader className="shrink-0 pe-8 pb-2 text-start">
             <OGDialogTitle className="text-lg leading-7">
               {localize('com_ui_admin_settings_section', { section: sectionName })}
             </OGDialogTitle>
@@ -360,7 +386,7 @@ const AdminSettingsDialog: React.FC<AdminSettingsDialogProps> = ({
           </OGDialogHeader>
 
           <form onSubmit={handleSubmit(onSubmit)} className="flex min-h-0 flex-1 flex-col">
-            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-2">
+            <div className="min-h-0 flex-1 overflow-y-auto py-2">
               <div className="flex min-h-14 items-center justify-between gap-4 px-2">
                 <span id={roleLabelId} className="text-text-primary text-sm">
                   {localize('com_ui_role_select')}
@@ -373,7 +399,7 @@ const AdminSettingsDialog: React.FC<AdminSettingsDialogProps> = ({
                   trigger={
                     <Ariakit.MenuButton
                       aria-labelledby={`${roleLabelId} ${roleValueId}`}
-                      className="border-border-control text-text-primary hover:bg-surface-hover focus-visible:ring-text-primary inline-flex h-10 w-36 items-center justify-between gap-2 rounded-lg border bg-transparent px-3 text-sm transition-colors focus-visible:ring-2 focus-visible:outline-hidden"
+                      className="border-border-control text-text-primary hover:bg-surface-hover popup-open:bg-surface-hover focus-visible:ring-text-primary inline-flex h-10 w-36 items-center justify-between gap-2 rounded-lg border bg-transparent px-3 text-sm transition-colors focus-visible:ring-2 focus-visible:outline-hidden"
                     >
                       <span id={roleValueId} className="truncate">
                         {selectedRole}
@@ -416,7 +442,7 @@ const AdminSettingsDialog: React.FC<AdminSettingsDialogProps> = ({
               )}
             </div>
 
-            <OGDialogFooter className="shrink-0 flex-row items-center justify-end bg-transparent px-6 pt-2 pb-6">
+            <OGDialogFooter className="shrink-0 flex-row items-center justify-end bg-transparent pt-2">
               <Button
                 type="submit"
                 variant="submit"

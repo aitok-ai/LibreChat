@@ -24,19 +24,20 @@ import type {
 } from './code/workspace';
 import type { BalanceRefillMode, RefillIntervalUnit } from './balance';
 import type { StatefulCodeEnvironment } from './stateful-code';
+import type { A2AAgentOption, Agent } from './types/agents';
 import type { CodeApprovalMode } from './code/approval';
 import type { EToolResources } from './types/tools';
 import type { SettingDefinition } from './generate';
 import type { TMinimalFeedback } from './feedback';
 import type { ContentTypes } from './types/runs';
 import type { ProviderId } from './providers';
-import type { Agent } from './types/agents';
 
 export * from './schemas';
 export * from './types/videoJobs';
 export * from './types/subagents';
 export * from './types/background';
 export * from './types/pullRequest';
+export * from './types/backgroundSignIn';
 
 export type TMessages = TMessage[];
 
@@ -306,6 +307,7 @@ export type TError = {
   response?: {
     data?: {
       message?: string;
+      code?: string;
     };
     status?: number;
   };
@@ -426,16 +428,24 @@ export type TChatProject = {
   instructions?: string;
   contextRevision?: number;
   file_ids?: string[];
-  /** Who added a file, for those that are not the owner's. */
-  contributed?: { file_id: string; user: string }[];
+  /** `PermissionBits` of the person asking; absent in lists. */
+  permissions?: number;
+  /** The owner's name, on a project somebody else shares with the person asking; empty when it
+   *  cannot be read. */
+  owner?: string;
+  /** How many it is shared with besides its owner; only for the owner, when they open it. */
+  sharedWith?: number;
+  instructionsEditor?: string;
+  instructionsAt?: string;
   hasInstructions?: boolean;
   fileCount?: number;
   user?: string;
-  conversationCount: number;
+  /** The owner's own chats; absent for everybody else. */
+  conversationCount?: number;
   lastConversationAt?: string | null;
   lastConversationId?: string | null;
   createdAt: string;
-  updatedAt: string;
+  updatedAt?: string;
 };
 
 export type TCreateChatProjectRequest = {
@@ -457,6 +467,8 @@ export type TChatProjectFile = {
   bytes?: number;
   createdAt?: string;
   availability: 'ready' | 'unavailable';
+  /** The name of whoever added it, when that is not the person asking. */
+  addedBy?: string;
 };
 
 export type TDeleteChatProjectResponse = {
@@ -543,6 +555,62 @@ export type TSharedMessagesResponse = Omit<TSharedLink, 'messages'> & {
   hasConfiguredSender?: boolean;
 };
 
+/** A chat shared with its project, as its author sees it. */
+export type TProjectChat = {
+  chatId: string;
+  projectId: string;
+  title: string;
+  /** Whether its files went along. */
+  files: boolean;
+  createdAt: string;
+  updatedAt: string;
+  /** The chat left the project because its author can no longer open it. */
+  detached?: boolean;
+};
+
+export type TProjectChatStatus = {
+  projectId: string | null;
+  temporary: boolean;
+  /** What sharing now would include. */
+  messages: number;
+  files: number;
+  tools: string[];
+  /** The deployment lets files go along. */
+  canIncludeFiles: boolean;
+  /** `newer` counts the messages since then. */
+  shared: (TProjectChat & { newer: number }) | null;
+};
+
+export type TProjectChatListItem = Pick<
+  TProjectChat,
+  'chatId' | 'title' | 'createdAt' | 'updatedAt'
+> & {
+  /** The author's name, empty when it cannot be read. */
+  author: string;
+  mine: boolean;
+};
+
+export type TProjectChatListResponse = {
+  chats: TProjectChatListItem[];
+  nextCursor: string | null;
+};
+
+export type TProjectChatMessagesResponse = TSharedMessagesResponse &
+  Pick<TProjectChatListItem, 'author' | 'mine'>;
+
+export type TShareProjectChatRequest = {
+  projectId: string;
+  conversationId: string;
+  /** The end of the branch to share; without it the whole chat is. */
+  targetMessageId?: string;
+  files?: boolean;
+};
+
+export type TStopProjectChatRequest = Pick<TProjectChat, 'projectId' | 'chatId'>;
+
+export type TContinueProjectChatRequest = TStopProjectChatRequest &
+  Pick<TForkSharedConvoRequest, 'targetMessageIndex' | 'shareRevision'>;
+
 export type TCreateShareLinkRequest = Pick<TConversation, 'conversationId'>;
 
 export type TUpdateShareLinkRequest = Pick<TSharedLink, 'shareId' | 'targetMessageId'>;
@@ -558,7 +626,12 @@ export type TSharedLinkGetResponse = Omit<TSharedLinkResponse, 'shareId'> & {
   success: boolean;
   /** Per-link "share files" choice; absent on legacy links (treated as enabled). */
   snapshotFiles?: boolean;
+  /** Whether the link was to share the artifacts of the chat, too. */
+  includeArtifacts?: boolean;
 };
+
+/** What a person chooses to share along with a chat. */
+export type TSharedLinkChoices = { snapshotFiles?: boolean; includeArtifacts?: boolean };
 
 // type for getting conversation tags
 export type TConversationTagsResponse = TConversationTag[];
@@ -626,6 +699,8 @@ export type TForkConvoResponse = {
 
 export type TForkSharedConvoRequest = {
   shareId: string;
+  /** Continues a chat shared with this project, where `shareId` is the shared chat's id. */
+  projectId?: string;
   /** Index of the viewer's active message within the shared payload; reduces the
    *  fork to that branch. An index is used because shared ids are re-anonymized
    *  per request and `createdAt` can collide, while the payload order is stable. */
@@ -721,14 +796,22 @@ export type ResponsesApiRouting = Record<string, ResponsesApiRoute>;
 
 export type TConfig = {
   responsesApiRouting?: ResponsesApiRouting;
+  /** Whether enabling `web_search` without an explicit `useResponsesApi` setting switches this custom endpoint to the Responses API. */
+  webSearchResponsesApi?: boolean;
   /** Azure model name -> the `reasoning_effort` values its deployment declares. */
   modelReasoningEfforts?: Record<string, string[]>;
+  /** Deployment `addParams.web_search` override (boolean for custom endpoints, or Azure model map). */
+  nativeWebSearch?: boolean | Record<string, boolean>;
   order: number;
   type?: EModelEndpoint;
   azure?: boolean;
   availableTools?: [];
   availableRegions?: string[];
   allowedProviders?: (string | EModelEndpoint)[];
+  /** The remote A2A agents that the user's role may pick. */
+  a2aAgents?: A2AAgentOption[];
+  /** Saved agents can be called over A2A, with an agent API key. */
+  a2aServing?: boolean;
   plugins?: Record<string, string>;
   name?: string;
   iconURL?: string;
@@ -737,6 +820,8 @@ export type TConfig = {
   version?: string;
   modelDisplayLabel?: string;
   modelLabels?: Record<string, string>;
+  /** The server refuses the address an administrator saved, so the endpoint cannot be used. */
+  addressBlocked?: boolean;
   userProvide?: boolean | null;
   userProvideURL?: boolean | null;
   userProvideAccessKeyId?: boolean;
@@ -746,6 +831,8 @@ export type TConfig = {
   disableBuilder?: boolean;
   retrievalModels?: string[];
   capabilities?: string[];
+  /** `endpoints.agents.defaultDeferLoading`: added MCP tools start deferred. */
+  defaultDeferLoading?: boolean;
   statefulCodeSessions?: {
     allowedEnvironments: StatefulCodeEnvironment[];
     environments?: TPublicCodeEnvironment[];
@@ -1181,7 +1268,17 @@ export type TImportResponse = {
    * The message associated with the response.
    */
   message: string;
+  /**
+   * Number of conversations written to the database.
+   */
+  imported?: number;
+  /**
+   * Number of conversations in the file that could not be read and were skipped.
+   */
+  failed?: number;
 };
+
+export type ConversationExportFormat = 'ChatGPT' | 'Claude' | 'Grok' | 'LibreChat' | 'Chatbot UI';
 
 /** Prompts */
 
@@ -1643,3 +1740,15 @@ export type TLangfusePromptSyncResult = {
    *  possible outcome. */
   complete?: boolean;
 };
+
+export type ConversationImportJob = {
+  id: string;
+  state: 'inspecting' | 'ready' | 'importing' | 'cancelling' | 'cancelled' | 'completed' | 'failed';
+  format?: ConversationExportFormat;
+  total: number;
+  imported: number;
+  skipped: number;
+  error?: 'invalid' | 'limit' | 'blocked' | 'expired' | 'failed';
+};
+
+export type ConversationImportAction = 'confirm' | 'cancel' | 'dismiss';

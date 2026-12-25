@@ -9,6 +9,8 @@ import type {
   ChannelArtifact,
   ChannelRunView,
   ChannelRunUsage,
+  ChannelRunFailureCode,
+  ChannelRunIncomplete,
   ChannelRunSummary,
   ChannelDeliveryPart,
   ChannelDeliveryPlan,
@@ -903,8 +905,7 @@ function appendFooter(parts: RenderedMessage[], run: ChannelRunView): void {
 }
 
 /** Its own block, not more text: the answer may have stopped inside a code block. */
-function appendStopped(parts: RenderedMessage[], notice: string): void {
-  const line = 'Stopped.' + notice;
+function appendEnding(parts: RenderedMessage[], line: string): void {
   let last = parts[parts.length - 1];
   if (
     !last?.blocks?.length ||
@@ -1027,6 +1028,40 @@ export interface SlackPlanOptions {
   appTitle?: string;
 }
 
+const notStarted = 'This request could not be started.';
+const FAILURE_CODE_MESSAGES: Record<ChannelRunFailureCode, string> = {
+  inbound_files_missing_scope:
+    'I couldn’t read the attached Slack file because this Slack app is missing the files:read permission. Reconnect the Slack app to enable file reading.',
+  inbound_files_vision_disabled:
+    'I couldn’t read the attached image because this agent does not have vision enabled.',
+  inbound_files_disabled:
+    'I couldn’t read the attached file because file uploads are disabled for this agent.',
+  inbound_files_document_unsupported:
+    'I couldn’t read the attached document because this agent’s model does not support document inputs.',
+  inbound_files_too_large:
+    'I couldn’t read the attached file because it exceeds the configured file size limit.',
+  inbound_files_unsupported_type:
+    'I couldn’t read the attached file because its file type is not supported (supported: PNG, JPEG, GIF, WebP, PDF, CSV, and plain-text snippets).',
+  inbound_files_unreadable:
+    'I couldn’t read the attached Slack file. Try sending a PNG, JPEG, GIF, WebP, PDF, CSV, or plain-text file within the size limit.',
+  access_denied: `${notStarted} You don't have access to this agent in LibreChat. Ask its owner or your administrator for access.`,
+  model_not_found: `${notStarted} This agent no longer exists in LibreChat.`,
+  response_not_found: `${notStarted} The conversation of this thread is no longer in LibreChat. Start a new thread.`,
+  insufficient_quota: `${notStarted} Your LibreChat balance is used up. Try again when it has been topped up.`,
+  terms_not_accepted: `${notStarted} Open LibreChat, accept the terms of service, and ask again.`,
+  content_policy_violation: `${notStarted} The moderation check refused it.`,
+  TWO_FACTOR_ENROLLMENT_REQUIRED: `${notStarted} Set up two-factor authentication in LibreChat, and ask again.`,
+  background_sign_in_required: `${notStarted} It needs your sign-in to act as you. Sign in, then send your message again.`,
+  start_refused: `${notStarted} Open LibreChat to check your account, or ask your administrator.`,
+};
+
+/** Ends an answer that is not whole. */
+const INCOMPLETE_NOTICES: Record<ChannelRunIncomplete, string> = {
+  max_output_tokens: 'The reply stops here because it reached the model’s length limit.',
+  max_tool_calls: 'The agent stopped here because it reached its step limit.',
+  content_filter: 'The reply stops here because the model provider’s content filter ended it.',
+};
+
 export function makeSlackPlan(
   run: ChannelRunView,
   native = false,
@@ -1044,21 +1079,26 @@ export function makeSlackPlan(
   if (snapshot.status === 'completed' && !snapshot.responseId) {
     throw new Error('Completed snapshot has no response cursor');
   }
-  const empty = snapshot.status === 'completed' && !snapshot.text.trim();
-  // A stopped run keeps what it had written; a run that stored nothing only says it was cancelled.
-  const kept = snapshot.status === 'cancelled' ? withoutOpenPresentation(snapshot.text) : '';
-  const stopped = Boolean(kept.trim());
-  let answer = snapshot.text;
-  if (stopped) {
-    answer = kept;
-  } else if (snapshot.status === 'failed') {
-    answer = 'Something went wrong while generating a reply. Please try again.';
-  } else if (snapshot.status === 'cancelled') {
+  const incomplete = snapshot.incomplete && INCOMPLETE_NOTICES[snapshot.incomplete];
+  // A run that ended early keeps what it had written, without a view it had only begun.
+  let answer =
+    incomplete || snapshot.status === 'cancelled'
+      ? withoutOpenPresentation(snapshot.text)
+      : snapshot.text;
+  const empty = snapshot.status === 'completed' && !answer.trim();
+  // A cancelled run that stored nothing only says it was cancelled.
+  const stopped = snapshot.status === 'cancelled' && Boolean(answer.trim());
+  const ending = stopped ? 'Stopped.' : !empty && incomplete;
+  if (snapshot.status === 'failed') {
+    answer =
+      (snapshot.failureCode && FAILURE_CODE_MESSAGES[snapshot.failureCode]) ||
+      'Something went wrong while generating a reply. Please try again.';
+  } else if (snapshot.status === 'cancelled' && !stopped) {
     answer = 'This request was cancelled.';
   }
   if (empty) {
     answer =
-      'The Agent finished without a text reply.' +
+      (incomplete || 'The Agent finished without a text reply.') +
       (snapshot.artifacts?.length
         ? ' Attachments are subject to this channel’s delivery limits.'
         : '');
@@ -1067,11 +1107,11 @@ export function makeSlackPlan(
     ? '\n\nAttachments are unavailable. The answer is preserved.'
     : '';
   let messages: RenderedMessage[];
-  if (snapshot.status === 'completed') messages = renderRichAnswer(answer, native, notice);
-  else if (stopped) {
+  if (ending) {
     messages = renderRichAnswer(answer, native);
-    appendStopped(messages, notice);
-  } else
+    appendEnding(messages, ending + notice);
+  } else if (snapshot.status === 'completed') messages = renderRichAnswer(answer, native, notice);
+  else
     messages = native ? renderAgentAnswer(answer + notice) : renderSlackDocument(answer + notice);
   let lossy = messages.some((message) => message.degraded);
   let hidden = messages.filter((message) => message.view).length;
@@ -1101,7 +1141,7 @@ export function makeSlackPlan(
         ? `\n\n<${escapeSlackText(continueUrl)}|${escapeSlackText(label)}>`
         : '';
     const shortNotice =
-      (stopped ? '\n\nStopped.' : '') +
+      (ending ? `\n\n${ending}` : '') +
       '\n\nReply shortened to fit this channel’s delivery limit.' +
       (showContinue ? '' : ' The full answer remains in the saved execution.');
     const reserved = Buffer.byteLength(shortNotice) + Buffer.byteLength(continueFallback);
@@ -1272,6 +1312,7 @@ export function streamFinalization(
   if (
     !snapshot ||
     snapshot.status !== 'completed' ||
+    snapshot.incomplete ||
     !snapshot.text.trim() ||
     parts.filter((part) => part.required).length !== 1
   )

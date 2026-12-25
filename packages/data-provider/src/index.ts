@@ -19,12 +19,15 @@ export * from './errors';
 export * from './runSteps';
 /* ui parts */
 export * from './parts';
+export * from './a2a';
 export * from './reasoning';
 export * from './toolTiming';
+export * from './toolDispatch';
 export * from './tracking';
 /* artifacts  */
 export * from './artifacts';
 export * from './exhibits';
+export * from './hidden';
 /* schema helpers  */
 export * from './parsers';
 /* custom/dynamic configurations  */
@@ -78,6 +81,7 @@ export type {
 export * from './types/subagents';
 export * from './types/background';
 export * from './types/pullRequest';
+export * from './types/backgroundSignIn';
 export * from './types/eventTypes';
 export * from './events/fields';
 export type { ProviderDescriptor } from './descriptor';
@@ -98,6 +102,8 @@ export {
   getVideoJob,
   cancelVideoJob,
   downloadVideoJobZip,
+  resolveAppUrl,
+  isAppPagePath,
   chatResume,
   fixedScheduleStream,
   fixedScheduleRunStream,
@@ -107,6 +113,8 @@ export {
   fileDownload,
   codeOutputDownload,
   buildLoginRedirectUrl,
+  a2aAgent,
+  a2aAgentCard,
 } from './api-endpoints';
 export { default as request } from './request';
 export { dataService };
@@ -148,6 +156,7 @@ export * from './channelLink';
 export * from './types/channelFeedback';
 export * from './types/channelRuns';
 export * from './types/connections';
+export * from './types/integrations';
 export * from './types/subscriptions';
 export * from './types/watches';
 
@@ -156,6 +165,7 @@ export * from './subagentGraphs';
 export * from './codeSetup';
 
 export * from './agents/references';
+export * from './agents/callers';
 
 export * from './compactionHistory';
 export * from './playground';

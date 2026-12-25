@@ -9,6 +9,7 @@ import { ShareMessagesProvider } from './ShareMessagesProvider';
 
 const defaultProps = {
   title: 'Shared conversation',
+  viewCount: 0,
   formattedDate: 'August 27, 2026',
   theme: 'system',
   langcode: 'en-US',

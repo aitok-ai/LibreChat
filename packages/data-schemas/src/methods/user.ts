@@ -30,6 +30,7 @@ import {
 import { adjustAgentFavoriteCounts, favoritedAgentIds } from '~/utils/favorites';
 import { closeResponseScopes, eraseResponseRecords } from './responseScope';
 import { evictAuthUserDocsForUsers } from '~/utils/eviction';
+import { getTenantId } from '~/config/tenantContext';
 import { signPayload } from '~/crypto';
 import logger from '~/config/winston';
 
@@ -107,6 +108,7 @@ export function createUserMethods(
   ) => Promise<IUser | null>;
   awaitAuthUserDocEviction: (userId: string) => Promise<void>;
   consumeBackupCode: (userId: string, codeHash: string) => Promise<boolean>;
+  consumeTOTPStep: (userId: string, totpSecret: string, step: number) => Promise<boolean>;
   claimSamlIdentity: (
     userId: string,
     samlId: string,
@@ -151,6 +153,7 @@ export function createUserMethods(
       openidIssuer?: string;
       twoFactorEnabled?: boolean;
       totpSecret?: string;
+      totpLastStep?: number;
       backupCodes?: Array<{
         codeHash: string;
         used: boolean;
@@ -395,9 +398,14 @@ export function createUserMethods(
       delete userData.expiresAt;
     }
 
+    const tenantId = getTenantId() ?? data.tenantId;
+    const scope = tenantId || { $in: [null, ''] };
     const referrer = data.refBy
-      ? await User.findById(data.refBy).select('_id name username').lean<IUser>()
+      ? await User.findOne({ _id: data.refBy, tenantId: scope })
+          .select('_id name username')
+          .lean<IUser>()
       : null;
+    userData.refBy = referrer ? String(referrer._id) : '';
     if (referrer) {
       userData.following = {
         ...userData.following,
@@ -408,7 +416,7 @@ export function createUserMethods(
     await creditStartBalance(user._id, balanceConfig);
     if (referrer) {
       await User.updateOne(
-        { _id: referrer._id },
+        { _id: referrer._id, tenantId: scope },
         {
           $push: { referrals: user._id },
           $inc: { numOfReferrals: 1 },
@@ -568,6 +576,30 @@ export function createUserMethods(
     const result = await mongoose.models.User.updateOne(
       { _id: userId, backupCodes: { $elemMatch: { codeHash, used: false } } },
       { $set: { 'backupCodes.$.used': true, 'backupCodes.$.usedAt': new Date() } },
+    );
+    if (result.modifiedCount !== 1) {
+      return false;
+    }
+    await invalidateAuthUserDocCache(userId);
+    return true;
+  }
+
+  /**
+   * Accepts an authenticator code's time step only when it is later than the last accepted one, so
+   * each code counts once. The stored secret is matched too: a step belongs to its own secret.
+   */
+  async function consumeTOTPStep(
+    userId: string,
+    totpSecret: string,
+    step: number,
+  ): Promise<boolean> {
+    const result = await mongoose.models.User.updateOne(
+      {
+        _id: userId,
+        totpSecret,
+        $or: [{ totpLastStep: null }, { totpLastStep: { $lt: step } }],
+      },
+      { $set: { totpLastStep: step } },
     );
     if (result.modifiedCount !== 1) {
       return false;
@@ -771,6 +803,10 @@ export function createUserMethods(
           { userId, tenantId: owner.tenantId },
           channelConfig,
         );
+        await mongoose.models.IntegrationAccount?.deleteMany({
+          user: userId,
+          tenantId: owner.tenantId || { $in: [null, ''] },
+        });
       }
       await mongoose.models.ToolApprovalGrant?.deleteMany({ user: userId });
       /** The deleted document says which favourites each agent loses, however they changed during cleanup. */
@@ -1148,6 +1184,7 @@ export function createUserMethods(
       openidIssuer?: string;
       twoFactorEnabled?: boolean;
       totpSecret?: string;
+      totpLastStep?: number;
       backupCodes?: Array<{
         codeHash: string;
         used: boolean;
@@ -1307,6 +1344,7 @@ export function createUserMethods(
     updateUser,
     awaitAuthUserDocEviction,
     consumeBackupCode,
+    consumeTOTPStep,
     updateProviderUser,
     claimSamlIdentity,
     updateTwoFactorEnrollment,

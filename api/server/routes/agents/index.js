@@ -23,7 +23,7 @@ const {
   keyRunContext,
   isAgentTriggerRequest,
   exemptAgentTriggerFromIpLimiter,
-  applyDiscordAskMemoryPolicy,
+  applyTurnMemoryPolicy,
   captureTurnOrigin,
   authenticateFixedDispatch,
   exemptTriggerFromUserLimiter,
@@ -39,6 +39,7 @@ const {
   createReplayWriter,
   attachReplayStream,
   closeReconnectableStream,
+  toClientResumeState,
 } = require('@librechat/api');
 const {
   bindProtectedTelemetry,
@@ -77,6 +78,7 @@ const {
 const { getFiles, getConvoCodeApprovalMode } = require('~/models');
 const stop = require('~/server/services/Agents/stop');
 const responses = require('./responses');
+const a2a = require('./a2a');
 const {
   reviewBackgroundResponse,
   submitBackgroundResponseReview,
@@ -85,6 +87,7 @@ const {
 const management = require('./management');
 const conversations = require('./conversations');
 const skills = require('./skills');
+const files = require('./files');
 const openai = require('./openai');
 const { v1 } = require('./v1');
 const chat = require('./chat');
@@ -138,6 +141,10 @@ const router = express.Router();
  * @see https://openresponses.org/specification
  */
 router.use('/v1/responses', responses);
+router.use('/v1/files', files);
+
+/** The same agents for A2A clients, with an API key (off unless configured). */
+router.use('/a2a/v1', a2a);
 
 /**
  * Machine-authenticated Agent Management routes.
@@ -160,7 +167,7 @@ router.use(requireJwtAuth);
 // middleware reads this stable decision instead of re-verifying an expired token.
 router.use((req, _res, next) => {
   captureTurnOrigin(req, isAgentTriggerRequest(req));
-  applyDiscordAskMemoryPolicy(req);
+  applyTurnMemoryPolicy(req);
   next();
 });
 // A delivery an API key posted spends under that key and keeps a record of its run.
@@ -572,7 +579,7 @@ const chatStatus = async (req, res) => {
     active: isActive,
     read: getConvoCodeApprovalMode,
   });
-  resumeState = authorizeAssistantResume(req, job, resumeState);
+  const clientResumeState = toClientResumeState(authorizeAssistantResume(req, job, resumeState));
   res.json({
     active: isActive,
     // What the run's next gated call is decided under, so an attaching client shows that mode.
@@ -582,11 +589,11 @@ const chatStatus = async (req, res) => {
     ...(unrecoveredSteers && { unrecoveredSteers }),
     streamId: conversationId,
     status: job.status,
-    aggregatedContent: resumeState?.aggregatedContent ?? [],
+    aggregatedContent: clientResumeState?.aggregatedContent ?? [],
     createdAt: job.createdAt,
     elapsedMs: getGenerationElapsedMs(job),
     isTemporary: isTemporaryGeneration(req, job.metadata),
-    resumeState,
+    resumeState: clientResumeState,
     // Surface the live pending approval so a client rebuilding from /chat/status
     // (reload / cross-replica) has the action id + payload to render and submit
     // the prompt, not just the knowledge that the stream is paused. Client-safe

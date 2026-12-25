@@ -1,6 +1,12 @@
+import { fileURLToPath } from 'node:url';
 import { maxWorkers, workerIdleMemoryLimit } from '../../config/jest.workers.cjs';
 
+const swcTransformer = fileURLToPath(new URL('../../config/jest.swc.cjs', import.meta.url));
+
 const esModules = [
+  // Its nested `jose` ships ES modules only, so both names are needed.
+  '@a2a-js/sdk',
+  'jose',
   'mongodb',
   '@librechat/agents',
   '@librechat/code',
@@ -38,16 +44,7 @@ export default {
   coverageReporters: ['text', 'cobertura'],
   testResultsProcessor: 'jest-junit',
   transform: {
-    '\\.[cm]?[jt]sx?$': [
-      'babel-jest',
-      {
-        plugins: ['@babel/plugin-transform-dynamic-import'],
-        presets: [
-          ['@babel/preset-env', { targets: { node: 'current' } }],
-          '@babel/preset-typescript',
-        ],
-      },
-    ],
+    '\\.[cm]?[jt]sx?$': swcTransformer,
   },
   transformIgnorePatterns: [`/node_modules/(?!(${esModules})/).*/`],
   moduleNameMapper: {

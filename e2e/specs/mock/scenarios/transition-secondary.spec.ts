@@ -4,7 +4,7 @@ import { closeSettingsButton, openSettings } from './ui-scale.helpers';
 import { openPanel } from './panels';
 
 /**
- * Secondary controls (`Web/Sources`, `VariableForm`, `CopyLink`, `McpOAuthDialog`,
+ * Secondary controls (`Web/Sources`, `VariableForm`, `CopyLink`, `SignIn`,
  * `SharePointPickerDialog`, `Avatar`, `DeleteAccount`, `BookmarkCardActions`,
  * `VersionItem`, `SetKeyDialog`) must emit explicit narrow `transition-property`
  * lists, preserve layout/progress/bidi/keyboard semantics, and honor
@@ -90,8 +90,8 @@ test('Web Sources, Account Settings, and Bookmark delete confirmation avoid tran
       },
     ],
     images: [
-      { imageUrl: '/__qa_img_1.svg', title: 'Compositor Timeline' },
-      { imageUrl: '/__qa_img_2.svg', title: 'RTL Mirroring Diagram' },
+      { imageUrl: 'https://images.example.com/__qa_img_1.svg', title: 'Compositor Timeline' },
+      { imageUrl: 'https://images.example.com/__qa_img_2.svg', title: 'RTL Mirroring Diagram' },
     ],
     references: [
       {
@@ -455,12 +455,12 @@ test('VariableForm floating label and CopyLink use composited/narrow transitions
   await page.emulateMedia({ reducedMotion: 'no-preference' });
 });
 
-test('McpOAuthDialog QR grid and SharePointPickerDialog loading fade preserve geometry and accessibility @scenario:secondary-mcp-oauth-and-sharepoint-picker-motion', async ({
+test('MCP sign-in QR grid and SharePointPickerDialog loading fade preserve geometry and accessibility @scenario:secondary-mcp-oauth-and-sharepoint-picker-motion', async ({
   page,
 }) => {
   await page.emulateMedia({ reducedMotion: 'no-preference' });
 
-  // 1. McpOAuthDialog QR disclosure grid via MCP Servers panel
+  // 1. MCP sign-in QR disclosure grid via MCP Servers panel
   const serverName = 'qa-oauth-srv';
   await page.route('**/api/mcp/servers', (route) =>
     route.fulfill({
@@ -516,9 +516,10 @@ test('McpOAuthDialog QR grid and SharePointPickerDialog loading fade preserve ge
   const serverCard = page.getByRole('listitem').filter({ hasText: 'QA OAuth Server' }).first();
   await expect(serverCard).toBeVisible({ timeout: 10000 });
   await serverCard.hover();
-  await serverCard.getByRole('button', { name: 'Connect', exact: true }).click();
+  await serverCard.getByRole('button', { name: 'More options' }).click();
+  await page.getByRole('menuitem', { name: 'Connect', exact: true }).click();
 
-  const oauthDialog = page.getByRole('dialog', { name: `Connect ${serverName}`, exact: true });
+  const oauthDialog = page.getByRole('dialog', { name: 'QA OAuth Server', exact: true });
   await expect(oauthDialog).toBeVisible({ timeout: 10000 });
 
   const readQrGrid = () =>

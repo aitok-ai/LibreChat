@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, useState } from 'react';
+import { memo, useId, useMemo, useRef, useState } from 'react';
 import * as Ariakit from '@ariakit/react';
 import { Folder, Plus } from 'lucide-react';
 import { EModelEndpoint, EToolResources } from 'librechat-data-provider';
@@ -24,7 +24,9 @@ function FileContext({
   showHeader?: boolean;
 }) {
   const localize = useLocalize();
+  const headingId = useId();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const addButtonRef = useRef<HTMLButtonElement>(null);
   const [files, setFiles] = useState<Map<string, ExtendedFile>>(new Map());
   const fileHandlingState = useMemo(() => ({ files, setFiles, conversation: null }), [files]);
   const [isPopoverActive, setIsPopoverActive] = useState(false);
@@ -98,6 +100,7 @@ function FileContext({
       setIsOpen={setIsPopoverActive}
       trigger={
         <Ariakit.MenuButton
+          ref={addButtonRef}
           disabled={disabledUploadButton}
           aria-label={addLabel}
           render={<Button variant="section-add" />}
@@ -122,8 +125,13 @@ function FileContext({
     </Button>
   );
 
+  const Wrapper = !workspace && showHeader ? 'section' : 'div';
+
   return (
-    <div className={workspace ? 'flex flex-col gap-2 pb-2' : 'flex flex-col gap-2'}>
+    <Wrapper
+      aria-labelledby={!workspace && showHeader ? headingId : undefined}
+      className={workspace ? 'flex flex-col gap-2 pb-2' : 'flex flex-col gap-2'}
+    >
       {workspace && (
         <RowHead
           label={localize('com_agents_file_context_label')}
@@ -136,9 +144,12 @@ function FileContext({
         <div className="flex items-center justify-between gap-2">
           {showHeader ? (
             <div className="flex min-w-0 items-center gap-1.5">
-              <span className="text-text-secondary text-2xs truncate font-medium tracking-wide uppercase">
+              <h3
+                id={headingId}
+                className="text-text-secondary text-2xs truncate font-medium tracking-wide uppercase"
+              >
                 {localize('com_agents_file_context_label')}
-              </span>
+              </h3>
               {/* A sentence or two, so it opens as a card like the other capabilities' info
                   rather than a tooltip, which is for a short name. */}
               <InfoHoverCard text={localize('com_agents_file_context_description')} />
@@ -163,11 +174,6 @@ function FileContext({
           Wrapper={({ children }) => <div className="flex flex-wrap gap-2">{children}</div>}
         />
       )}
-      {!agent_id && (
-        <p className="text-text-secondary text-2xs leading-snug">
-          {localize('com_agents_file_context_disabled')}
-        </p>
-      )}
       <input
         multiple={true}
         type="file"
@@ -182,8 +188,9 @@ function FileContext({
         onOpenChange={setIsSharePointDialogOpen}
         onFilesSelected={(sharePointFiles) => void handleSharePointFiles(sharePointFiles)}
         maxSelectionCount={endpointFileConfig?.fileLimit}
+        returnFocusRef={addButtonRef}
       />
-    </div>
+    </Wrapper>
   );
 }
 

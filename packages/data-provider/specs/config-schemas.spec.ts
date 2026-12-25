@@ -10,6 +10,7 @@ import {
   isAllDataRetention,
   isForcedTemporaryRetention,
   configSchema,
+  BASE_ONLY_CONFIG_SECTIONS,
   balanceSchema,
   interfaceSchema,
   fileStorageSchema,
@@ -1498,6 +1499,51 @@ describe('configSchema fileSearchMaxLength', () => {
 });
 
 describe('configSchema skillSync', () => {
+  it.each([undefined, true, false])('accepts source sharePublicly=%s', (sharePublicly) => {
+    const result = configSchema.safeParse({
+      version: '1.3.13',
+      skillSync: {
+        github: {
+          enabled: true,
+          sources: [
+            {
+              id: 'skills',
+              owner: 'example',
+              repo: 'skills',
+              paths: ['skills'],
+              credentialKey: 'github-skills',
+              sharePublicly,
+            },
+          ],
+        },
+      },
+    });
+    expect(result.success).toBe(true);
+    expect(result.data?.skillSync?.github?.sources[0]?.sharePublicly).toBe(sharePublicly);
+  });
+
+  it.each(['false', 0, null])('rejects non-boolean source sharePublicly=%s', (sharePublicly) => {
+    const result = configSchema.safeParse({
+      version: '1.3.13',
+      skillSync: {
+        github: {
+          enabled: true,
+          sources: [
+            {
+              id: 'skills',
+              owner: 'example',
+              repo: 'skills',
+              paths: ['skills'],
+              credentialKey: 'github-skills',
+              sharePublicly,
+            },
+          ],
+        },
+      },
+    });
+    expect(result.success).toBe(false);
+  });
+
   it('accepts a GitHub skill sync source with explicit paths and credential key', () => {
     const result = configSchema.safeParse({
       version: '1.3.11',
@@ -2445,6 +2491,19 @@ describe('resolveLocalizedString', () => {
   });
 });
 
+describe('configSchema envDestinations', () => {
+  const parse = (envDestinations: unknown) =>
+    configSchema.safeParse({ version: '1.3.19', envDestinations }).success;
+
+  it('lists addresses by variable name, and is set by librechat.yaml alone', () => {
+    expect(parse({ GATEWAY_KEY: ['https://gateway.example.com/v1', '${GATEWAY_URL}'] })).toBe(true);
+    expect(parse({ '${GATEWAY_KEY}': ['https://gateway.example.com'] })).toBe(false);
+    expect(parse({ GATEWAY_KEY: [] })).toBe(false);
+    expect(parse({ GATEWAY_KEY: 'https://gateway.example.com' })).toBe(false);
+    expect(BASE_ONLY_CONFIG_SECTIONS).toContain('envDestinations');
+  });
+});
+
 describe('configSchema langfuse', () => {
   it('accepts tenant Langfuse connection config', () => {
     const result = configSchema.safeParse({
@@ -2484,6 +2543,14 @@ describe('configSchema langfuse', () => {
     });
 
     expect(result.success).toBe(true);
+  });
+
+  it('preserves supported trace scopes and rejects unknown values', () => {
+    const config = (scope: string) => ({ version: '1.3.7', langfuse: { trace: { scope } } });
+    for (const scope of ['all', 'agents']) {
+      expect(configSchema.parse(config(scope)).langfuse?.trace?.scope).toBe(scope);
+    }
+    expect(configSchema.safeParse(config('approved')).success).toBe(false);
   });
 
   it('accepts trace identity and metadata allowlists', () => {
